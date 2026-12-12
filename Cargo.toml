@@ -1,0 +1,25 @@
+[package]
+name = "ccp-router"
+version = "0.1.0"
+edition = "2024"
+description = "Local gateway for Claude Code: Claude models go to Anthropic untouched with your own login, every other model goes to a model proxy"
+license = "MIT"
+repository = "https://github.com/Chaitanya-Keyal/ccp"
+readme = "README.md"
+
+[dependencies]
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "webpki-roots", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "fs"] }
+toml = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

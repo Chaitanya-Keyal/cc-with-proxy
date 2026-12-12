@@ -1,0 +1,92 @@
+# cc-with-proxy
+
+`ccp` is Claude Code with every model you have in `/model`: your Claude subscription, plus anything a
+model proxy such as [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) serves (a ChatGPT
+plan, Azure, an Anthropic API key, OpenAI-compatible gateways, local models). Switch between them in
+the middle of a conversation.
+
+```
+Claude Code ──> ccp-router (localhost) ──┬─ claude-* ids ──> api.anthropic.com   (your own login, unchanged)
+                                         └─ <source>/<id> ─> your model proxy    (proxy key only)
+```
+
+- **Subscription Claude passes through untouched.** Requests for plain Claude ids go to Anthropic
+  with the same path, headers and body bytes Claude Code sent; only `Host` and hop-by-hop headers
+  differ. That is the LLM-gateway flow Anthropic documents for Claude Code. The router stores nothing.
+- **Everything else goes to your proxy.** For prefixed ids like `gpt/gpt-6` the router removes your
+  Claude token, Anthropic's safety-review request (`safeguards` and its beta) and `metadata`, and
+  adds the proxy's client key.
+- **The picker is built from the proxy.** `ccp` asks the proxy for its model list on every start and
+  writes Claude Code's `modelPicker` setting, grouped and labelled by source. Anthropic's own rows
+  stay first. Add or remove a model on the proxy and it shows up in `/model` next time.
+
+## What it handles
+
+| | |
+|---|---|
+| Subscription limit | `on_limit`: `deny` (default, nothing changes), `api-key` (same model as `api/claude-…` on the proxy), or any proxy model. Switches back at the reset time Anthropic sends. |
+| Long tool lists | Claude Code sends every MCP tool to models it doesn't know (often hundreds). OpenAI-style APIs take at most 128, so `max_tools` trims per prefix: Claude Code's own tools first, then tools already used, then the MCP servers in `keep_mcp`. |
+| Deferred tools | Tools sent with `defer_loading` are dropped until the model finds them; `tool_reference` blocks become plain text, since only Anthropic expands them. |
+| Your default model | `/model` + Enter saves the pick for plain `claude` too. `ccp` puts the old default back on exit if a proxy model was saved. Press `s` in the picker to switch for the session only. |
+| Auto mode | Claude turns get Anthropic's server-side check. Other models fall back to Claude Code's own check (a Sonnet call on your subscription) while Anthropic still offers it; after that, risky actions ask first. |
+
+## Rules it keeps
+
+- Your Claude login only ever goes to Anthropic, unchanged, from your own unmodified Claude Code.
+  Don't put a Claude subscription login inside a proxy: storing or relaying claude.ai tokens is
+  what Anthropic's terms forbid.
+- No faked safety review: other models' output is never sent to Anthropic as if it were Claude's.
+- Anthropic doesn't support non-Claude models behind a gateway. If a Claude Code update breaks that
+  part, plain `claude` still works.
+
+## Install
+
+Linux with systemd user services. Needs Rust, `curl`, `python3` and Claude Code.
+
+```sh
+cargo build --release
+install -m 755 target/release/ccp-router ccp ~/.local/bin/
+mkdir -p ~/.config/ccp && cp examples/router.toml ~/.config/ccp/
+# put your proxy client key in ~/.config/ccp/proxy-key (mode 600), then:
+cp examples/ccp-router.service ~/.config/systemd/user/
+systemctl --user enable --now ccp-router
+ccp            # any claude arguments work: ccp -p "hi" --model gpt/gpt-6
+```
+
+`examples/router.toml` explains every setting. With no picker settings, every prefixed model shows
+under its prefix and behaves like Sonnet in Claude Code (Claude ids behave as themselves).
+
+## The proxy side
+
+Any proxy that speaks Anthropic's Messages API (`/v1/messages`, and `/v1/models` with
+`display_name`) works. With CLIProxyAPI:
+
+- give every upstream a `prefix` and set `routing.force-model-prefix: true`, so ids are
+  `<source>/<model>` and never clash (for an OAuth login such as a ChatGPT plan, put `"prefix"` in
+  its saved login file);
+- set `upstream.claude.disable-cloaking-model-list: true` (plain ids in the model list) and
+  `disable-claude-cloak-mode: true` (API-key Claude goes out as normal API calls);
+- `display-name` on each model becomes the picker label;
+- per-model `thinking.levels` clamps effort for upstreams that reject some levels;
+- `oauth.excluded-models` hides a login's older models.
+
+## Gotchas
+
+- **Claude Code hides Fable rows on plans without Fable**, matching any id containing
+  `claude-fable`, whatever `behavesAs` says. Give API-key Fable another alias on the proxy (for
+  example `api/fable-5-2`); `ccp-router picker` warns when it sees one.
+- **Ids without a prefix are left out of the picker**: the router would send them to Anthropic.
+- **Other clients of the same proxy** (OpenCode's openai-compatible provider, agents with a fixed
+  model list) don't read `/v1/models` themselves. Sync their lists from the proxy when it changes.
+
+## Tests
+
+```sh
+cargo test                                     # routing, body rewrites, tool trimming, picker
+python3 tests/e2e.py target/release/ccp-router # against fake upstreams: byte-identical passthrough,
+                                               # no Claude token on the proxy route, on_limit
+```
+
+## Licence
+
+MIT

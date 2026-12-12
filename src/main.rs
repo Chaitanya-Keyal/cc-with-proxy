@@ -1,0 +1,745 @@
+//! ccp-router: a local gateway for Claude Code.
+//!
+//! * Requests for plain Claude model ids (`claude-…`) go to Anthropic unchanged: same path, same
+//!   headers (only `Host` and hop-by-hop headers differ), same body bytes. Claude Code's own
+//!   login travels with them, which is the gateway flow Anthropic documents.
+//! * Requests for prefixed ids (`<source>/<model>`, e.g. `local/qwen3`) go to a model proxy
+//!   (such as CLIProxyAPI) with the proxy's client key. The Claude login, the safety-review
+//!   request (`safeguards` + its beta) and `metadata` are removed first.
+//! * When Anthropic says the subscription limit is reached, `on_limit` decides what happens until
+//!   the reset: `deny` (default, nothing changes), `api-key` (use `<api_prefix><model>` on the
+//!   proxy) or a proxy model id.
+//!
+//! Subcommands: `serve` (default), `picker <out.json>` (write Claude Code `modelPicker` settings
+//! from the proxy's model list), `status`.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::Incoming,
+    header::{HeaderMap, HeaderName, HeaderValue},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioIo},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+type Body = BoxBody<Bytes, hyper::Error>;
+type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+// ---------------------------------------------------------------- config
+
+#[derive(Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+struct Config {
+    /// Where the router listens (loopback only).
+    listen: String,
+    anthropic_url: String,
+    /// Base URL of the model proxy (no trailing slash).
+    proxy_url: String,
+    /// File holding this machine's client key for the proxy.
+    proxy_key_file: String,
+    /// "deny" | "api-key" | "<prefixed proxy model id>"
+    on_limit: String,
+    /// Prefix of the proxy's API-key Claude models, used by on_limit = "api-key".
+    api_prefix: String,
+    /// Optional: Claude Code request class (x-claude-code-request-class) -> proxy model id.
+    /// Only used when Claude Code sends hint headers (CLAUDE_CODE_GATEWAY_HINT_HEADERS=1).
+    classes: HashMap<String, String>,
+    /// Most tools a provider accepts, by model-id prefix (OpenAI-style APIs stop at 128).
+    max_tools: HashMap<String, usize>,
+    /// MCP servers whose tools to keep first when trimming to max_tools.
+    keep_mcp: Vec<String>,
+    picker: Picker,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+struct Picker {
+    /// Labels for sources, in picker order. A source not listed here still shows, under its
+    /// prefix, after the listed ones.
+    sources: Vec<Source>,
+    /// Which Claude model each row behaves like (context, effort levels). First match wins;
+    /// `behaves_as = "self"` uses the id without its prefix. Unmatched rows: a Claude id behaves
+    /// as itself, anything else as `default_behaves_as`.
+    tiers: Vec<Tier>,
+    default_behaves_as: String,
+    /// Extra rows, e.g. a fixed effort as a CLIProxyAPI suffix: `gpt/gpt-6(high)`.
+    extra: Vec<Extra>,
+    /// Ids (exact, or ending in `*`) to leave out of the picker.
+    hide: Vec<String>,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Source {
+    prefix: String,
+    label: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Tier {
+    pattern: String,
+    behaves_as: String,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Extra {
+    model: String,
+    label: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            listen: "127.0.0.1:18080".into(),
+            anthropic_url: "https://api.anthropic.com".into(),
+            proxy_url: "http://127.0.0.1:8317".into(),
+            proxy_key_file: "~/.config/ccp/proxy-key".into(),
+            on_limit: "deny".into(),
+            api_prefix: "api/".into(),
+            classes: HashMap::new(),
+            max_tools: HashMap::new(),
+            keep_mcp: vec![],
+            picker: Picker::default(),
+        }
+    }
+}
+
+impl Default for Picker {
+    fn default() -> Self {
+        Picker {
+            sources: vec![],
+            tiers: vec![],
+            default_behaves_as: "claude-sonnet-5-5".into(),
+            extra: vec![],
+            hide: vec![],
+        }
+    }
+}
+
+fn expand(p: &str) -> PathBuf {
+    match p.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest),
+        None => PathBuf::from(p),
+    }
+}
+
+fn config_path() -> PathBuf {
+    if let Ok(p) = std::env::var("CCP_CONFIG") {
+        return PathBuf::from(p);
+    }
+    let base = std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| expand("~/.config"));
+    base.join("ccp/router.toml")
+}
+
+fn load_config() -> Result<Config, String> {
+    let path = config_path();
+    match std::fs::read_to_string(&path) {
+        Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn read_key(cfg: &Config) -> Result<String, String> {
+    let p = expand(&cfg.proxy_key_file);
+    let k = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let k = k.trim().to_string();
+    if k.is_empty() {
+        return Err(format!("{} is empty", p.display()));
+    }
+    Ok(k)
+}
+
+fn glob(pattern: &str, s: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => s.starts_with(prefix),
+        None => pattern == s,
+    }
+}
+
+// ---------------------------------------------------------------- state
+
+struct State {
+    cfg: Config,
+    proxy_key: HeaderValue,
+    client: HttpClient,
+    /// Unix seconds until which the subscription is paused (limit reached).
+    paused_until: Mutex<Option<u64>>,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+impl State {
+    fn paused(&self) -> Option<u64> {
+        let mut p = self.paused_until.lock().unwrap();
+        match *p {
+            Some(t) if t > now() => Some(t),
+            Some(_) => {
+                *p = None;
+                eprintln!("ccp-router: subscription limit reset, back to Anthropic");
+                None
+            }
+            None => None,
+        }
+    }
+}
+
+fn client() -> HttpClient {
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .build();
+    Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(90)).build(https)
+}
+
+// ---------------------------------------------------------------- routing
+
+#[derive(Debug, Clone, PartialEq)]
+enum Route {
+    Anthropic,
+    Proxy(String),
+}
+
+/// Pure routing decision, separate so it can be tested.
+fn decide(cfg: &Config, model: Option<&str>, class: Option<&str>, paused: bool) -> Route {
+    if let Some(m) = model
+        && m.contains('/') {
+            return Route::Proxy(m.to_string());
+        }
+    if let Some(target) = class.and_then(|c| cfg.classes.get(c)) {
+        return Route::Proxy(target.clone());
+    }
+    match (model, paused, cfg.on_limit.as_str()) {
+        (Some(m), true, "api-key") => Route::Proxy(format!("{}{}", cfg.api_prefix, m)),
+        (Some(_), true, "deny") | (None, _, _) | (_, false, _) => Route::Anthropic,
+        (Some(_), true, target) => Route::Proxy(target.to_string()),
+    }
+}
+
+const HOP_BY_HOP: [&str; 9] = [
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
+    "transfer-encoding", "upgrade", "host",
+];
+
+fn copy_headers(src: &HeaderMap, drop: &[&str]) -> HeaderMap {
+    let mut out = HeaderMap::with_capacity(src.len());
+    for (k, v) in src {
+        let name = k.as_str();
+        if HOP_BY_HOP.contains(&name) || drop.contains(&name) {
+            continue;
+        }
+        out.append(k.clone(), v.clone());
+    }
+    out
+}
+
+/// Remove anthropic-beta values that only make sense on Anthropic with a claude.ai login.
+fn filter_beta(v: &str) -> String {
+    v.split(',')
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && !b.starts_with("oauth-") && !b.starts_with("dangerous-tool-use"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Body for the proxy route: new model, no safety-review request, no account metadata, and
+/// deferred tools resolved the way Anthropic's server would (see `resolve_deferred_tools`).
+fn proxy_body(bytes: &Bytes, model: &str, cfg: &Config) -> Bytes {
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(Value::Object(mut o)) => {
+            o.remove("safeguards");
+            o.remove("metadata");
+            o.insert("model".into(), Value::String(model.to_string()));
+            let used = resolve_deferred_tools(&mut o);
+            let max = cfg.max_tools.iter().filter(|(p, _)| model.starts_with(p.as_str())).map(|(_, n)| *n).min();
+            if let Some(max) = max {
+                trim_tools(&mut o, max, &used, &cfg.keep_mcp);
+            }
+            Bytes::from(serde_json::to_vec(&Value::Object(o)).unwrap_or_default())
+        }
+        _ => bytes.clone(),
+    }
+}
+
+/// Claude Code sends most MCP tools with `defer_loading: true`; the model finds them with its
+/// ToolSearch tool, and Anthropic's server expands the `tool_reference` blocks in the result.
+/// Other providers know neither (and OpenAI-style APIs take at most 128 tools), so: drop the
+/// deferred tools nobody has asked for yet, keep the ones a `tool_reference` or earlier
+/// `tool_use` names (without the flag), and turn each `tool_reference` into a short text block.
+fn resolve_deferred_tools(o: &mut serde_json::Map<String, Value>) -> std::collections::HashSet<String> {
+    let mut wanted = std::collections::HashSet::new();
+    if let Some(msgs) = o.get_mut("messages").and_then(Value::as_array_mut) {
+        for m in msgs.iter_mut() {
+            let Some(content) = m.get_mut("content").and_then(Value::as_array_mut) else { continue };
+            for block in content.iter_mut() {
+                if block.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && let Some(n) = block.get("name").and_then(Value::as_str) {
+                        wanted.insert(n.to_string());
+                    }
+                let Some(inner) = block.get_mut("content").and_then(Value::as_array_mut) else { continue };
+                for c in inner.iter_mut() {
+                    if c.get("type").and_then(Value::as_str) == Some("tool_reference") {
+                        let name = c.get("tool_name").and_then(Value::as_str).unwrap_or("").to_string();
+                        *c = json!({"type": "text", "text": format!("Tool {name} is now available.")});
+                        wanted.insert(name);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tools) = o.get_mut("tools").and_then(Value::as_array_mut) {
+        let before = tools.len();
+        let deferred_in = tools.iter().filter(|t| t.get("defer_loading").and_then(Value::as_bool) == Some(true)).count();
+        let ts_in = tools.iter().any(|t| t.get("name").and_then(Value::as_str) == Some("ToolSearch"));
+        tools.retain_mut(|t| {
+            let deferred = t.get("defer_loading").and_then(Value::as_bool) == Some(true);
+            if !deferred {
+                return true;
+            }
+            let keep = t.get("name").and_then(Value::as_str).is_some_and(|n| wanted.contains(n));
+            if keep
+                && let Some(obj) = t.as_object_mut() {
+                    obj.remove("defer_loading");
+                }
+            keep
+        });
+        if std::env::var_os("CCP_TOOL_LOG").is_some() {
+            eprintln!("tools: {before} in ({deferred_in} deferred, ToolSearch {ts_in}), {} out", tools.len());
+        }
+    }
+    wanted
+}
+
+/// Cut the tool list to `max` for providers with a limit. Order of preference: Claude Code's
+/// own tools, tools already used in this conversation, MCP servers listed in `keep_mcp` (in that
+/// order), then the rest as Claude Code sent them.
+fn trim_tools(o: &mut serde_json::Map<String, Value>, max: usize, used: &std::collections::HashSet<String>, keep_mcp: &[String]) {
+    let Some(tools) = o.get_mut("tools").and_then(Value::as_array_mut) else { return };
+    if tools.len() <= max {
+        return;
+    }
+    let rank = |t: &Value| -> (usize, usize) {
+        let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+        if !name.starts_with("mcp__") {
+            return (0, 0);
+        }
+        if used.contains(name) {
+            return (1, 0);
+        }
+        let server = name.trim_start_matches("mcp__").split("__").next().unwrap_or("");
+        match keep_mcp.iter().position(|k| k == server) {
+            Some(i) => (2, i),
+            None => (3, 0),
+        }
+    };
+    let total = tools.len();
+    let mut indexed: Vec<(usize, Value)> = std::mem::take(tools).into_iter().enumerate().collect();
+    indexed.sort_by_key(|(i, t)| (rank(t), *i));
+    indexed.truncate(max);
+    indexed.sort_by_key(|(i, _)| *i);
+    *tools = indexed.into_iter().map(|(_, t)| t).collect();
+    eprintln!("ccp-router: sent {max} of {total} tools (provider limit); built-in tools kept first");
+}
+
+fn error_response(status: StatusCode, msg: &str) -> Response<Body> {
+    let body = json!({"type": "error", "error": {"type": "api_error", "message": format!("ccp-router: {msg}")}});
+    let mut r = Response::new(full(Bytes::from(body.to_string())));
+    *r.status_mut() = status;
+    r.headers_mut().insert("content-type", HeaderValue::from_static("application/json"));
+    r
+}
+
+fn full(b: Bytes) -> Body {
+    Full::new(b).map_err(|never| match never {}).boxed()
+}
+
+fn upstream_uri(base: &str, path: &str) -> Result<hyper::Uri, String> {
+    format!("{}{}", base.trim_end_matches('/'), path).parse().map_err(|e| format!("bad upstream url: {e}"))
+}
+
+async fn send(st: &State, method: Method, uri: hyper::Uri, headers: HeaderMap, body: Bytes) -> Response<Body> {
+    let mut req = Request::new(Full::new(body));
+    *req.method_mut() = method;
+    *req.uri_mut() = uri;
+    *req.headers_mut() = headers;
+    match st.client.request(req).await {
+        Ok(resp) => {
+            let (mut parts, body) = resp.into_parts();
+            parts.headers = copy_headers(&parts.headers, &[]);
+            Response::from_parts(parts, body.boxed())
+        }
+        Err(e) => error_response(StatusCode::BAD_GATEWAY, &format!("upstream unreachable: {e}")),
+    }
+}
+
+/// Note a subscription limit from Anthropic's response headers.
+fn watch_limit(st: &State, resp: &Response<Body>) {
+    let h = resp.headers();
+    let status = h.get("anthropic-ratelimit-unified-status").and_then(|v| v.to_str().ok());
+    if resp.status() == StatusCode::TOO_MANY_REQUESTS && status == Some("rejected") {
+        let reset = h
+            .get("anthropic-ratelimit-unified-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|t| *t > now())
+            .unwrap_or_else(|| now() + 15 * 60);
+        let mut p = st.paused_until.lock().unwrap();
+        if *p != Some(reset) {
+            eprintln!("ccp-router: subscription limit reached until {reset} (unix); on_limit = {}", st.cfg.on_limit);
+        }
+        *p = Some(reset);
+    } else if resp.status().is_success() {
+        *st.paused_until.lock().unwrap() = None;
+    }
+}
+
+async fn handle(req: Request<Incoming>, st: Arc<State>) -> Result<Response<Body>, hyper::Error> {
+    let started = Instant::now();
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+
+    if let Some(cmd) = path.strip_prefix("/_ccp/") {
+        return Ok(internal(cmd, &st).await);
+    }
+
+    let bytes = body.collect().await?.to_bytes();
+    let model = if bytes.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("model").and_then(Value::as_str).map(String::from))
+    };
+    let class = parts.headers.get("x-claude-code-request-class").and_then(|v| v.to_str().ok()).map(String::from);
+    let route = decide(&st.cfg, model.as_deref(), class.as_deref(), st.paused().is_some());
+
+    let resp = match &route {
+        Route::Anthropic => match upstream_uri(&st.cfg.anthropic_url, &path) {
+            Ok(uri) => {
+                let headers = copy_headers(&parts.headers, &[]);
+                let r = send(&st, parts.method.clone(), uri, headers, bytes).await;
+                watch_limit(&st, &r);
+                r
+            }
+            Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        },
+        Route::Proxy(target) => match upstream_uri(&st.cfg.proxy_url, &path) {
+            Ok(uri) => {
+                let mut headers =
+                    copy_headers(&parts.headers, &["authorization", "x-api-key", "cookie", "anthropic-beta", "content-length"]);
+                if let Some(beta) = parts.headers.get("anthropic-beta").and_then(|v| v.to_str().ok()) {
+                    let kept = filter_beta(beta);
+                    if !kept.is_empty()
+                        && let Ok(v) = HeaderValue::from_str(&kept) {
+                            headers.insert(HeaderName::from_static("anthropic-beta"), v);
+                        }
+                }
+                headers.insert(HeaderName::from_static("x-api-key"), st.proxy_key.clone());
+                let body = if bytes.is_empty() { bytes } else { proxy_body(&bytes, target, &st.cfg) };
+                send(&st, parts.method.clone(), uri, headers, body).await
+            }
+            Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        },
+    };
+
+    let where_ = match &route {
+        Route::Anthropic => "anthropic".to_string(),
+        Route::Proxy(m) => format!("proxy {m}"),
+    };
+    eprintln!(
+        "{} {} model={} class={} -> {} {} {}ms",
+        parts.method,
+        parts.uri.path(),
+        model.as_deref().unwrap_or("-"),
+        class.as_deref().unwrap_or("-"),
+        where_,
+        resp.status().as_u16(),
+        started.elapsed().as_millis()
+    );
+    Ok(resp)
+}
+
+async fn internal(cmd: &str, st: &State) -> Response<Body> {
+    match cmd {
+        "status" => {
+            let body = json!({"paused_until": st.paused(), "on_limit": st.cfg.on_limit, "proxy_url": st.cfg.proxy_url});
+            let mut r = Response::new(full(Bytes::from(body.to_string())));
+            r.headers_mut().insert("content-type", HeaderValue::from_static("application/json"));
+            r
+        }
+        _ => error_response(StatusCode::NOT_FOUND, "unknown internal path"),
+    }
+}
+
+// ---------------------------------------------------------------- picker
+
+async fn proxy_models(cfg: &Config, key: &str) -> Result<Vec<(String, String)>, String> {
+    let c = client();
+    let mut req = Request::new(Full::new(Bytes::new()));
+    *req.uri_mut() = upstream_uri(&cfg.proxy_url, "/v1/models")?;
+    req.headers_mut().insert("x-api-key", HeaderValue::from_str(key).map_err(|e| e.to_string())?);
+    req.headers_mut().insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    let resp = tokio::time::timeout(Duration::from_secs(10), c.request(req))
+        .await
+        .map_err(|_| "model proxy timed out".to_string())?
+        .map_err(|e| format!("model proxy unreachable: {e}"))?;
+    let status = resp.status();
+    let body = resp.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
+    if !status.is_success() {
+        return Err(format!("model proxy returned {status}"));
+    }
+    let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let data = v.get("data").and_then(Value::as_array).ok_or("no data in model list")?;
+    Ok(data
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id")?.as_str()?.to_string();
+            let name = m.get("display_name").and_then(Value::as_str).unwrap_or(&id).to_string();
+            Some((id, name))
+        })
+        .collect())
+}
+
+fn build_picker(cfg: &Config, models: &[(String, String)]) -> Value {
+    let p = &cfg.picker;
+    let bare = |id: &str| id.split_once('/').map(|x| x.1).unwrap_or(id).to_string();
+    let behaves = |id: &str| -> String {
+        match p.tiers.iter().find(|t| glob(&t.pattern, id)) {
+            Some(t) if t.behaves_as == "self" => bare(id),
+            Some(t) => t.behaves_as.clone(),
+            None if bare(id).starts_with("claude-") => bare(id),
+            None => p.default_behaves_as.clone(),
+        }
+    };
+    // Group: position in `sources`, else after them, by prefix.
+    let group = |id: &str| -> (usize, String, String, String) {
+        let prefix = id.split_once('/').map(|x| format!("{}/", x.0)).unwrap_or_default();
+        match p.sources.iter().position(|s| id.starts_with(&s.prefix)) {
+            Some(i) => (i, prefix, p.sources[i].label.clone(), p.sources[i].description.clone()),
+            None => (p.sources.len(), prefix.clone(), prefix.trim_end_matches('/').to_string(), String::new()),
+        }
+    };
+    let mut rows: Vec<((usize, String), String, Value)> = Vec::new();
+    for (id, name) in models {
+        // Ids without a prefix would be routed to Anthropic, not the proxy: leave them out.
+        if !id.contains('/') || p.hide.iter().any(|h| glob(h, id)) {
+            continue;
+        }
+        let (i, prefix, label, desc) = group(id);
+        let row = json!({"model": id, "label": format!("{label} · {name}"), "description": desc, "behavesAs": behaves(id)});
+        rows.push(((i, prefix), name.to_lowercase(), row));
+    }
+    for e in &p.extra {
+        let (i, prefix, _, desc) = group(&e.model);
+        let desc = e.description.clone().unwrap_or(desc);
+        let base = e.model.split('(').next().unwrap_or(&e.model);
+        let row = json!({"model": e.model, "label": e.label, "description": desc, "behavesAs": behaves(base)});
+        rows.push(((i, prefix), e.label.to_lowercase(), row));
+    }
+    rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    json!({"modelPicker": {"replaceBuiltInOptions": false, "options": rows.into_iter().map(|r| r.2).collect::<Vec<_>>()}})
+}
+
+// ---------------------------------------------------------------- main
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cfg = match load_config() {
+        Ok(c) => c,
+        Err(e) => die(&format!("config: {e}")),
+    };
+    match args.first().map(String::as_str) {
+        None | Some("serve") => serve(cfg).await,
+        Some("picker") => {
+            let out = args.get(1).unwrap_or_else(|| die("usage: ccp-router picker <out.json>"));
+            let key = read_key(&cfg).unwrap_or_else(|e| die(&e));
+            let models = proxy_models(&cfg, &key).await.unwrap_or_else(|e| die(&e));
+            for (id, _) in &models {
+                if id.contains("claude-fable") {
+                    eprintln!("ccp-router: {id}: Claude Code hides ids containing \"claude-fable\" on plans without Fable; give it another name on the proxy (e.g. fable-5-2)");
+                }
+            }
+            let picker = build_picker(&cfg, &models);
+            let n = picker["modelPicker"]["options"].as_array().map(Vec::len).unwrap_or(0);
+            let tmp = format!("{out}.tmp");
+            std::fs::write(&tmp, serde_json::to_vec_pretty(&picker).unwrap()).unwrap_or_else(|e| die(&e.to_string()));
+            std::fs::rename(&tmp, out).unwrap_or_else(|e| die(&e.to_string()));
+            println!("{n} proxy models in the picker");
+        }
+        Some("check") => {
+            println!("config ok: {}", config_path().display());
+        }
+        Some("addr") => println!("{}", cfg.listen),
+        Some(other) => die(&format!("unknown command {other}; use serve, picker <out.json>, addr or check")),
+    }
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("ccp-router: {msg}");
+    std::process::exit(1)
+}
+
+async fn serve(cfg: Config) {
+    let key = read_key(&cfg).unwrap_or_else(|e| die(&e));
+    let proxy_key = HeaderValue::from_str(&key).unwrap_or_else(|_| die("proxy key has invalid characters"));
+    let addr: std::net::SocketAddr = cfg.listen.parse().unwrap_or_else(|e| die(&format!("listen: {e}")));
+    if !addr.ip().is_loopback() {
+        die("listen must be a loopback address");
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));
+    eprintln!("ccp-router listening on {addr}; proxy {}; on_limit {}", cfg.proxy_url, cfg.on_limit);
+    let st = Arc::new(State { cfg, proxy_key, client: client(), paused_until: Mutex::new(None) });
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("accept: {e}");
+                continue;
+            }
+        };
+        let st = st.clone();
+        tokio::spawn(async move {
+            let svc = service_fn(move |req| handle(req, st.clone()));
+            if let Err(e) = http1::Builder::new().keep_alive(true).serve_connection(TokioIo::new(stream), svc).await
+                && !e.is_incomplete_message() {
+                    eprintln!("connection: {e}");
+                }
+        });
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(on_limit: &str) -> Config {
+        Config { on_limit: on_limit.into(), ..Config::default() }
+    }
+
+    #[test]
+    fn routes() {
+        let c = cfg("deny");
+        assert_eq!(decide(&c, Some("claude-opus-5-5"), None, false), Route::Anthropic);
+        assert_eq!(decide(&c, Some("local/qwen3"), None, false), Route::Proxy("local/qwen3".into()));
+        assert_eq!(decide(&c, Some("api/claude-opus-5-5"), None, false), Route::Proxy("api/claude-opus-5-5".into()));
+        assert_eq!(decide(&c, None, None, true), Route::Anthropic);
+        // deny: limit changes nothing
+        assert_eq!(decide(&c, Some("claude-opus-5-5"), None, true), Route::Anthropic);
+        // api-key: same model on the API key
+        let c = cfg("api-key");
+        assert_eq!(decide(&c, Some("claude-haiku-5-5"), None, true), Route::Proxy("api/claude-haiku-5-5".into()));
+        assert_eq!(decide(&c, Some("claude-haiku-5-5"), None, false), Route::Anthropic);
+        // a proxy model
+        let c = cfg("local/qwen3");
+        assert_eq!(decide(&c, Some("claude-haiku-5-5"), None, true), Route::Proxy("local/qwen3".into()));
+        // a prefixed model is never rerouted
+        assert_eq!(decide(&c, Some("gpt/gpt-6"), None, true), Route::Proxy("gpt/gpt-6".into()));
+    }
+
+    #[test]
+    fn classes() {
+        let mut c = cfg("deny");
+        c.classes.insert("title".into(), "local/qwen3-small".into());
+        assert_eq!(decide(&c, Some("claude-haiku-5-5"), Some("title"), false), Route::Proxy("local/qwen3-small".into()));
+        assert_eq!(decide(&c, Some("claude-haiku-5-5"), Some("main"), false), Route::Anthropic);
+    }
+
+    #[test]
+    fn beta_filter() {
+        assert_eq!(filter_beta("oauth-2025-04-20, dangerous-tool-use-2026-09-03,context-1m-2025-08-07"), "context-1m-2025-08-07");
+        assert_eq!(filter_beta("oauth-2025-04-20"), "");
+    }
+
+    #[test]
+    fn body_rewrite() {
+        let b = Bytes::from(r#"{"model":"claude-x","safeguards":{"a":1},"metadata":{"user_id":"u"},"messages":[]}"#);
+        let out: Value = serde_json::from_slice(&proxy_body(&b, "local/qwen3", &Config::default())).unwrap();
+        assert_eq!(out["model"], "local/qwen3");
+        assert!(out.get("safeguards").is_none() && out.get("metadata").is_none());
+        assert!(out.get("messages").is_some());
+    }
+
+    #[test]
+    fn deferred_tools() {
+        let b = Bytes::from(r#"{"model":"x","tools":[{"name":"Bash"},{"name":"mcp__a__b","defer_loading":true},{"name":"mcp__a__c","defer_loading":true},{"name":"mcp__a__d","defer_loading":true}],
+          "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"1","name":"mcp__a__d","input":{}}]},
+                      {"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":[{"type":"tool_reference","tool_name":"mcp__a__b"}]}]}]}"#);
+        let out: Value = serde_json::from_slice(&proxy_body(&b, "local/x", &Config::default())).unwrap();
+        let names: Vec<&str> = out["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Bash", "mcp__a__b", "mcp__a__d"]);
+        assert!(out["tools"][1].get("defer_loading").is_none());
+        assert_eq!(out["messages"][1]["content"][0]["content"][0]["type"], "text");
+    }
+
+    #[test]
+    fn tool_limit() {
+        let mut tools = vec![json!({"name": "Bash"}), json!({"name": "Read"})];
+        for i in 0..200 {
+            tools.push(json!({"name": format!("mcp__big__t{i}")}));
+        }
+        tools.push(json!({"name": "mcp__fav__x"}));
+        tools.push(json!({"name": "mcp__used__y"}));
+        let body = json!({"model": "m", "tools": tools, "messages": [{"role": "assistant", "content": [{"type": "tool_use", "id": "1", "name": "mcp__used__y", "input": {}}]}]});
+        let mut cfg = Config::default();
+        cfg.keep_mcp = vec!["fav".into()];
+        cfg.max_tools.insert("gpt/".into(), 128);
+        let out: Value = serde_json::from_slice(&proxy_body(&Bytes::from(body.to_string()), "gpt/gpt-6", &cfg)).unwrap();
+        let names: Vec<&str> = out["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), 128);
+        assert!(names.contains(&"Bash") && names.contains(&"mcp__fav__x") && names.contains(&"mcp__used__y"));
+        // no limit for other prefixes
+        let out: Value = serde_json::from_slice(&proxy_body(&Bytes::from(body.to_string()), "local/qwen", &cfg)).unwrap();
+        assert_eq!(out["tools"].as_array().unwrap().len(), 204);
+    }
+
+    #[test]
+    fn picker_rows() {
+        let mut c = Config::default();
+        c.picker.sources = vec![Source { prefix: "api/".into(), label: "API".into(), description: "API credit".into() }];
+        c.picker.tiers = vec![Tier { pattern: "gpt/*".into(), behaves_as: "claude-opus-5-5".into() }];
+        let models = vec![
+            ("local/qwen".to_string(), "Qwen".to_string()),
+            ("api/claude-opus-5-5".to_string(), "Opus 5.5".to_string()),
+            ("gpt/big".to_string(), "Big".to_string()),
+            ("unprefixed".to_string(), "U".to_string()),
+        ];
+        let p = build_picker(&c, &models);
+        let rows = p["modelPicker"]["options"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["label"], "API · Opus 5.5");
+        assert_eq!(rows[0]["description"], "API credit");
+        assert_eq!(rows[0]["behavesAs"], "claude-opus-5-5");
+        assert_eq!(rows[1]["label"], "gpt · Big");
+        assert_eq!(rows[1]["behavesAs"], "claude-opus-5-5");
+        assert_eq!(rows[2]["label"], "local · Qwen");
+        assert_eq!(rows[2]["behavesAs"], "claude-sonnet-5-5");
+        assert_eq!(p["modelPicker"]["replaceBuiltInOptions"], false);
+    }
+}

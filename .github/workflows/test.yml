@@ -1,0 +1,22 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --release -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+      - run: python3 tests/e2e.py target/release/ccp-router
+      - run: bash -n ccp
