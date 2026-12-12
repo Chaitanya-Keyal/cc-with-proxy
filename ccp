@@ -53,8 +53,22 @@ PY
       echo "ccp: put plain claude's default model back (${before:-default}); '$now' was saved from ccp" >&2 ;;
   esac
 }
-trap restore EXIT
 
-env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
-  ANTHROPIC_BASE_URL="http://$addr" \
+# Hand this process over to claude (exec), so tmux and anything else that asks which program runs
+# here sees claude, not this script. A watcher puts plain claude's model back once claude exits. It
+# shares claude's process group, so it ignores the keys the terminal turns into signals and the hangup
+# when the pane closes. Its notice goes to the terminal, or to a log when stderr isn't one, so
+# `ccp -p ... 2>&1 | ...` doesn't wait on it.
+pid=$$
+(
+  trap '' INT QUIT TSTP HUP
+  [ -t 2 ] || exec 2>>"$CACHE/restore.log"
+  tail --pid="$pid" -f /dev/null 2>/dev/null ||
+    while kill -0 "$pid" 2>/dev/null; do sleep 1; done
+  restore
+) </dev/null >/dev/null &
+
+# CCP=1 marks the session as a ccp one, for tools that resume it later (resume with ccp, not claude).
+exec env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+  CCP=1 ANTHROPIC_BASE_URL="http://$addr" \
   claude --settings "$CACHE/picker.json" "$@"

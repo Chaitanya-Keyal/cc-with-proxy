@@ -28,6 +28,7 @@ Claude Code ──> ccp-router (localhost) ──┬─ claude-* ids ──> api
 | Long tool lists | Claude Code sends every MCP tool to models it doesn't know (often hundreds). OpenAI-style APIs take at most 128, so `max_tools` trims per prefix: Claude Code's own tools first, then tools already used, then the MCP servers in `keep_mcp`. |
 | Deferred tools | Tools sent with `defer_loading` are dropped until the model finds them; `tool_reference` blocks become plain text, since only Anthropic expands them. |
 | Your default model | `/model` + Enter saves the pick for plain `claude` too. `ccp` puts the old default back on exit if a proxy model was saved. Press `s` in the picker to switch for the session only. |
+| Terminals and resuming | `ccp` hands its process over to `claude`, so tmux and similar tools see `claude` running. Sessions get `CCP=1` in their environment, so a tool that resumes them later can use `ccp --resume`, not `claude --resume`. |
 | Auto mode | Claude turns get Anthropic's server-side check. Other models fall back to Claude Code's own check (a Sonnet call on your subscription) while Anthropic still offers it; after that, risky actions ask first. |
 
 ## Rules it keeps
