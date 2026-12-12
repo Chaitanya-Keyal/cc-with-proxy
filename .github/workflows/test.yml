@@ -19,4 +19,11 @@ jobs:
       - run: cargo test
       - run: cargo build --release
       - run: python3 tests/e2e.py target/release/ccp-router
-      - run: bash -n ccp
+      - run: bash -n ccp && bash -n install.sh
+      - name: Installer, from this checkout
+        run: |
+          d=$(mktemp -d)
+          CCP_BIN_DIR=$d/bin XDG_CONFIG_HOME=$d/cfg ./install.sh --no-service </dev/null
+          test -x $d/bin/ccp && test -x $d/bin/ccp-router && test -f $d/cfg/ccp/router.toml
+          CCP_BIN_DIR=$d/bin XDG_CONFIG_HOME=$d/cfg ./install.sh --uninstall
+          test ! -e $d/bin/ccp

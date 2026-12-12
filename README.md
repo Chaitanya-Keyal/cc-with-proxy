@@ -41,20 +41,26 @@ Claude Code ──> ccp-router (localhost) ──┬─ claude-* ids ──> api
 
 ## Install
 
-Linux with systemd user services. Needs Rust, `curl`, `python3` and Claude Code.
+Linux (x86_64 or ARM). Needs Claude Code, `curl` and `python3`.
 
 ```sh
-cargo build --release
-install -m 755 target/release/ccp-router ccp ~/.local/bin/
-mkdir -p ~/.config/ccp && cp examples/router.toml ~/.config/ccp/
-# put your proxy client key in ~/.config/ccp/proxy-key (mode 600), then:
-cp examples/ccp-router.service ~/.config/systemd/user/
-systemctl --user enable --now ccp-router
+curl -fsSL https://raw.githubusercontent.com/Chaitanya-Keyal/cc-with-proxy/main/install.sh | bash
+```
+
+It downloads the latest release (checksum-verified), installs `ccp` and `ccp-router` to
+`~/.local/bin`, asks for your proxy's URL and client key (the key is stored in
+`~/.config/ccp/proxy-key`, mode 600), sets up a systemd user service where there is one, and checks
+the proxy answers. Without systemd, `ccp` starts the router itself. Then:
+
+```sh
 ccp            # any claude arguments work: ccp -p "hi" --model gpt/gpt-6
 ```
 
-`examples/router.toml` explains every setting. With no picker settings, every prefixed model shows
-under its prefix and behaves like Sonnet in Claude Code (Claude ids behave as themselves).
+Options: `--from-source` (build with cargo), `--version vX.Y.Z`, `--no-service`, `--uninstall`
+(keeps `~/.config/ccp`). From a clone, `./install.sh` builds that checkout.
+
+`~/.config/ccp/router.example.toml` explains every setting. With no picker settings, every prefixed
+model shows under its prefix and behaves like Sonnet in Claude Code (Claude ids behave as themselves).
 
 ## The proxy side
 

@@ -2,7 +2,8 @@
 # ccp (cc with proxy): Claude Code with every model in /model.
 #   - Plain Claude ids (claude-...) go to Anthropic untouched, with your own Claude login.
 #   - Prefixed ids (<source>/<model>) go to your model proxy.
-# Needs ccp-router running (systemd --user unit ccp-router). Arguments pass straight to claude.
+# Starts ccp-router if it isn't running (its systemd user service, or in the background). Arguments pass
+# straight to claude.
 set -euo pipefail
 
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/ccp"
@@ -10,10 +11,18 @@ SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 mkdir -p "$CACHE"
 
 addr=$(ccp-router addr)
-if ! curl -s -m 2 -o /dev/null "http://$addr/_ccp/status"; then
-  systemctl --user start ccp-router 2>/dev/null || true
-  for _ in 1 2 3 4 5 6 7 8 9 10; do curl -s -m 1 -o /dev/null "http://$addr/_ccp/status" && break; sleep 0.3; done
-  curl -s -m 2 -o /dev/null "http://$addr/_ccp/status" || { echo "ccp: ccp-router is not running (systemctl --user status ccp-router)" >&2; exit 1; }
+up() { curl -s -m 1 -o /dev/null "http://$addr/_ccp/status"; }
+wait_up() { for _ in $(seq 1 15); do up && return 0; sleep 0.2; done; return 1; }
+if ! up; then
+  # The systemd user service if there is one; if that doesn't answer, run the router ourselves.
+  if systemctl --user cat ccp-router >/dev/null 2>&1; then
+    systemctl --user start ccp-router 2>/dev/null || true
+    wait_up || true
+  fi
+  if ! up; then
+    nohup ccp-router serve >>"$CACHE/router.log" 2>&1 </dev/null &
+    wait_up || { echo "ccp: ccp-router didn't start; see $CACHE/router.log" >&2; exit 1; }
+  fi
 fi
 
 # Rebuild the /model list from the proxy; keep the last one if the proxy is unreachable.
