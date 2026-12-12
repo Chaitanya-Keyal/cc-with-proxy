@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install ccp (cc with proxy): Claude Code with every model your model proxy serves.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Chaitanya-Keyal/cc-with-proxy/main/install.sh | bash
+#   curl -fsSL --retry 4 --retry-all-errors https://raw.githubusercontent.com/Chaitanya-Keyal/cc-with-proxy/main/install.sh | bash
 #
 # Or from a clone: ./install.sh   (builds from source with cargo)
 #
@@ -78,15 +78,15 @@ else
   esac
   if [ "$FROM_SOURCE" = 0 ] && [ -n "$TARGET" ]; then
     if [ -z "$VERSION" ]; then
-      VERSION=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])' 2>/dev/null || true)
+      VERSION=$(curl -fsSL --retry 4 --retry-all-errors "https://api.github.com/repos/$REPO/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])' 2>/dev/null || true)
     fi
   fi
   if [ "$FROM_SOURCE" = 0 ] && [ -n "$TARGET" ] && [ -n "$VERSION" ]; then
     NAME="ccp-$VERSION-$TARGET.tar.gz"
     URL="https://github.com/$REPO/releases/download/$VERSION/$NAME"
     say "Downloading $NAME"
-    curl -fsSL -o "$WORK/$NAME" "$URL"
-    curl -fsSL -o "$WORK/$NAME.sha256" "$URL.sha256"
+    curl -fsSL --retry 4 --retry-all-errors -o "$WORK/$NAME" "$URL"
+    curl -fsSL --retry 4 --retry-all-errors -o "$WORK/$NAME.sha256" "$URL.sha256"
     (cd "$WORK" && sha256sum -c "$NAME.sha256" >/dev/null) || die "checksum mismatch for $NAME"
     tar -xzf "$WORK/$NAME" -C "$WORK"
     SRC="$WORK/ccp-$VERSION-$TARGET"; ROUTER="$SRC/ccp-router"
@@ -94,7 +94,7 @@ else
     have cargo || die "no prebuilt binary for $(uname -s) $(uname -m); install Rust (https://rustup.rs) and run again"
     REF="${VERSION:-main}"
     say "Building $REF from source"
-    curl -fsSL "https://github.com/$REPO/archive/$REF.tar.gz" | tar -xz -C "$WORK"
+    curl -fsSL --retry 4 --retry-all-errors "https://github.com/$REPO/archive/$REF.tar.gz" | tar -xz -C "$WORK"
     SRC=$(echo "$WORK"/cc-with-proxy-*)
     (cd "$SRC" && cargo build --release --locked)
     ROUTER="$SRC/target/release/ccp-router"
