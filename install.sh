@@ -72,8 +72,8 @@ if [ -n "$HERE" ] && [ -f "$HERE/Cargo.toml" ] && [ -f "$HERE/src/main.rs" ]; th
   SRC="$HERE"; ROUTER="$HERE/target/release/ccp-router"
 else
   case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) TARGET=x86_64-unknown-linux-musl ;;
-    Linux-aarch64|Linux-arm64) TARGET=aarch64-unknown-linux-musl ;;
+    Linux-x86_64) TARGET=x86_64 ;;
+    Linux-aarch64|Linux-arm64) TARGET=arm64 ;;
     *) TARGET="" ;;
   esac
   if [ "$FROM_SOURCE" = 0 ] && [ -n "$TARGET" ]; then
@@ -82,14 +82,14 @@ else
     fi
   fi
   if [ "$FROM_SOURCE" = 0 ] && [ -n "$TARGET" ] && [ -n "$VERSION" ]; then
-    NAME="ccp-$VERSION-$TARGET.tar.gz"
-    URL="https://github.com/$REPO/releases/download/$VERSION/$NAME"
-    say "Downloading $NAME"
-    curl -fsSL --retry 4 --retry-all-errors -o "$WORK/$NAME" "$URL"
-    curl -fsSL --retry 4 --retry-all-errors -o "$WORK/$NAME.sha256" "$URL.sha256"
-    (cd "$WORK" && sha256sum -c "$NAME.sha256" >/dev/null) || die "checksum mismatch for $NAME"
+    NAME="ccp-linux-$TARGET.tar.gz"
+    BASE="https://github.com/$REPO/releases/download/$VERSION"
+    say "Downloading $NAME ($VERSION)"
+    curl -fsSL --retry 4 --retry-all-errors -o "$WORK/$NAME" "$BASE/$NAME"
+    curl -fsSL --retry 4 --retry-all-errors -o "$WORK/SHA256SUMS" "$BASE/SHA256SUMS"
+    (cd "$WORK" && grep " $NAME\$" SHA256SUMS | sha256sum -c - >/dev/null) || die "checksum mismatch for $NAME"
     tar -xzf "$WORK/$NAME" -C "$WORK"
-    SRC="$WORK/ccp-$VERSION-$TARGET"; ROUTER="$SRC/ccp-router"
+    SRC="$WORK/ccp-linux-$TARGET"; ROUTER="$SRC/ccp-router"
   else
     have cargo || die "no prebuilt binary for $(uname -s) $(uname -m); install Rust (https://rustup.rs) and run again"
     REF="${VERSION:-main}"
