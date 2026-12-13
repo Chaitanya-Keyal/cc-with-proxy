@@ -1,0 +1,84 @@
+# ~/.config/ccp/config.toml: ccp's optional settings, read at the start of each Claude Code session.
+# Every setting is optional; these are examples, not defaults. The proxy's URL and key aren't here:
+# they're the plugin's options (/plugin, then ccp, then Configure).
+
+# What Claude requests do once Anthropic says your subscription limit is reached, until it resets.
+# The request that hit the limit goes on there at once, so the reply just continues.
+#   "deny"     nothing changes; Claude Code shows the limit as usual (default)
+#   "api-key"  send them as <api_prefix><model> to the proxy, paid from an Anthropic API key
+#   "<id>"     send them to that proxy model, e.g. "local/qwen3"
+on_limit = "deny"
+api_prefix = "api/"
+
+# Providers that refuse long tool lists (OpenAI-style APIs stop at 128), by id prefix. Claude
+# Code's own tools are kept first, then tools already used in the conversation, then these MCP
+# servers' tools.
+max_tools = { "gpt/" = 128 }
+keep_mcp = []
+
+# Whether you sign in to Claude Code with a Claude subscription (default true). Without one, Claude
+# Code runs with no login, Anthropic's own models leave /model, and nothing reaches Anthropic with
+# credentials. The plugin puts what Claude Code needs for that in its settings.json, which Claude
+# Code reads as it starts: a change here applies from the session after.
+subscription = true
+
+# Without a subscription: the proxy model Claude Code uses wherever it would pick a Claude model
+# itself (its starting model, background tasks such as titles, subagents).
+# default_model = "gpt/gpt-6"
+
+# Optional proxy model for Claude Code's local auto-mode checks. This applies even when you have
+# quota. If the subscription is absent or rate limited, actions requiring classification are denied
+# unless this checker is active. The chat fallback never serves as an implicit checker.
+# auto_mode_model = "gpt/gpt-6"
+# Optional, rate limits only: skip cooled-down checkers and try backups in order.
+# Claude is skipped if subscription = false. Backups also receive tool inputs and context.
+# auto_mode_fallbacks = ["claude-sonnet-5-5", "local/checker"]
+
+# Models that /fast speeds up while one of them is the session's model. In a session where it's on,
+# they go out with speed = "fast", which CLIProxyAPI passes to OpenAI as the priority tier (Codex's
+# Fast mode: quicker, and it uses a ChatGPT plan faster). Only models your plan offers Fast for. On
+# a Claude model, /fast is Claude Code's own.
+fast = ["gpt/gpt-6"]
+
+# Optional rate-limit chains. A matching rule overrides on_limit; [] disables fallback.
+# Exact IDs win, then the longest prefix ending in *. Each provider is tried once, in order.
+# Only include providers you trust with the full conversation.
+# [fallbacks]
+# "claude-*" = ["gpt/gpt-6", "local/qwen3"]
+# "gpt/*" = ["claude-opus-5-5", "local/qwen3"]
+# "local/*" = ["gpt/gpt-6", "claude-sonnet-5-5"]
+
+# The /model picker. Every prefixed model the proxy lists shows up, labelled "<label> · <name>".
+[picker]
+# What a row behaves like in Claude Code (context window, effort levels) when no tier below
+# matches. Claude ids behave as themselves.
+default_behaves_as = "claude-sonnet-5-5"
+# Leave models out (exact ids, or ending in *).
+hide = []
+
+# Sources listed here come first, in this order, with their own label and description; any other
+# prefix follows, labelled with the prefix itself.
+[[picker.sources]]
+prefix = "api/"
+label = "API"
+description = "Anthropic API key"
+
+[[picker.sources]]
+prefix = "gpt/"
+label = "GPT"
+description = "ChatGPT plan"
+
+[[picker.sources]]
+prefix = "local/"
+label = "Local"
+description = "this machine"
+
+# First match wins; "self" uses the id without its prefix.
+[[picker.tiers]]
+pattern = "gpt/*"
+behaves_as = "claude-opus-5-5"
+
+# Extra rows, e.g. a fixed effort level using CLIProxyAPI's suffix syntax.
+# [[picker.extra]]
+# model = "gpt/gpt-6(xhigh)"
+# label = "GPT · GPT-6 (xhigh)"

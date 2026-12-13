@@ -2,7 +2,9 @@ name: test
 
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -12,19 +14,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          components: clippy
-      - run: cargo clippy --release -- -D warnings
-      - run: cargo test
-      - run: cargo build --release
-      - run: python3 tests/e2e.py target/release/ccp-router
-      - run: bash -n ccp && bash -n install.sh
+          node-version: lts/*
+      - name: Plugin's rules
+        run: node --test tests/
+      - run: bash -n install.sh
+      - name: Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+      - name: Plugin and marketplace checks
+        run: |
+          claude plugin validate plugin
+          claude plugin validate .
+      - name: End to end (real claude -p with the plugin installed, against fake servers)
+        run: python3 tests/e2e.py
       - name: Installer, from this checkout
         run: |
           d=$(mktemp -d)
-          CCP_BIN_DIR=$d/bin XDG_CONFIG_HOME=$d/cfg CLAUDE_CONFIG_DIR=$d/claude XDG_DATA_HOME=$d/data ./install.sh --no-service </dev/null
-          test -x $d/bin/ccp && test -x $d/bin/ccp-router && test -f $d/cfg/ccp/router.toml
-          test -f $d/data/ccp/plugin/hooks/register.ts
-          CCP_BIN_DIR=$d/bin XDG_CONFIG_HOME=$d/cfg CLAUDE_CONFIG_DIR=$d/claude XDG_DATA_HOME=$d/data ./install.sh --uninstall
-          test ! -e $d/bin/ccp && test ! -e $d/data/ccp/plugin
+          export HOME=$d XDG_CONFIG_HOME=$d/cfg CLAUDE_CONFIG_DIR=$d/claude XDG_CACHE_HOME=$d/cache XDG_DATA_HOME=$d/data
+          mkdir -p "$HOME/.local/bin"
+          touch "$HOME/.local/bin/ccp"
+          ./install.sh </dev/null
+          claude plugin list | grep -F ccp@cc-with-proxy
+          ./install.sh --uninstall
+          test -f "$HOME/.local/bin/ccp"
+          if claude plugin list | grep -F ccp@cc-with-proxy; then exit 1; fi
