@@ -22,6 +22,20 @@ api_prefix = "api/"
 max_tools = { "gpt/" = 128 }
 keep_mcp = []
 
+# Whether you sign in to Claude Code with a Claude subscription (default true). Without one, ccp
+# starts Claude Code with no login, Anthropic's own models leave /model, and nothing reaches
+# Anthropic with credentials.
+subscription = true
+
+# Without a subscription: the proxy model Claude Code uses wherever it would pick a Claude model
+# itself (its starting model, background tasks such as titles, subagents).
+# default_model = "gpt/gpt-6"
+
+# The model for auto mode's safety check (CLAUDE_CODE_AUTO_MODE_MODEL). With a subscription, leave
+# it out to keep Claude Code's default (Sonnet, on the subscription). Without one and left out, auto
+# mode can't approve anything itself and denies instead; use Manual or Accept edits mode.
+# auto_mode_model = "gpt/gpt-6"
+
 # Models that /fast-gpt speeds up. In a session where it's on, the router sends these with
 # speed = "fast", which CLIProxyAPI passes to OpenAI as the priority tier (Codex's Fast mode:
 # quicker, and it uses a ChatGPT plan faster). Only models your plan offers Fast for.

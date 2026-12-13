@@ -7,6 +7,8 @@ Proves:
   2. prefixed requests reach the "proxy" with the proxy key only: no Authorization, no
      Claude x-api-key, no safeguards/metadata, no oauth-/dangerous-tool-use betas.
   3. on_limit: deny leaves routing alone after a 429 limit; api-key moves claude-* to api/claude-*.
+  5. subscription = false: claude-* go to default_model on the proxy, nothing reaches Anthropic
+     with credentials, and the no-check-model placeholder is refused locally.
   4. Fast mode: speed is only sent once the session switched it on; GET reads without switching.
 Run: python3 tests/e2e.py target/release/ccp-router
 """
@@ -29,7 +31,7 @@ def records(d):
 
 TMPS = []
 
-def run(on_limit, limit_upstream):
+def run(on_limit, limit_upstream, extra=""):
     tmp = tempfile.mkdtemp(prefix="ccp-e2e-")
     TMPS.append(tmp)
     a, p, r = free_port(), free_port(), free_port()
@@ -40,7 +42,7 @@ def run(on_limit, limit_upstream):
     with open(f"{tmp}/key", "w") as f: f.write("proxy-client-key\n")
     with open(f"{tmp}/router.toml", "w") as f:
         f.write(f'listen = "127.0.0.1:{r}"\nanthropic_url = "http://127.0.0.1:{a}"\nproxy_url = "http://127.0.0.1:{p}"\n'
-                f'proxy_key_file = "{tmp}/key"\non_limit = "{on_limit}"\nfast = ["local/*"]\n')
+                f'proxy_key_file = "{tmp}/key"\non_limit = "{on_limit}"\nfast = ["local/*"]\n' + extra)
     env = dict(os.environ, CCP_CONFIG=f"{tmp}/router.toml")
     procs.append(subprocess.Popen([ROUTER, "serve"], env=env, stderr=open(f"{tmp}/router.log", "w")))
     for port in (a, p, r): wait(port)
@@ -127,6 +129,21 @@ try:
     check("api-key: first request hit the limit (429)", s1 == 429)
     check("api-key: next request went to the proxy as api/claude-opus-5-5", s2 == 200 and len(px) == 1 and json.loads(base64.b64decode(px[0]["body_b64"]))["model"] == "api/claude-opus-5-5")
     check("api-key: proxy never sees the Claude token", "authorization" not in {k.lower() for k, _ in px[0]["headers"]})
+finally:
+    stop(procs)
+
+# 5: no subscription
+tmp, r, procs = run("deny", False, 'subscription = false\ndefault_model = "local/qwen3"\n')
+try:
+    s1, _ = post(r, CLAUDE_BODY, HEADERS)
+    px = records(f"{tmp}/proxy")
+    check("no subscription: claude-* went to the proxy as default_model", s1 == 200 and not records(f"{tmp}/anthropic") and len(px) == 1 and json.loads(base64.b64decode(px[0]["body_b64"]))["model"] == "local/qwen3")
+    c = http.client.HTTPConnection("127.0.0.1", r, timeout=10); c.request("GET", "/api/hello", headers=dict(HEADERS)); c.getresponse().read(); c.close()
+    an = records(f"{tmp}/anthropic")
+    check("no subscription: model-less calls reach anthropic without credentials", len(an) == 1 and not {k.lower() for k, _ in an[0]["headers"]} & {"authorization", "x-api-key"})
+    nocheck = CLAUDE_BODY.replace(b'"claude-opus-5-5"', b'"ccp/no-auto-mode-model-set-auto_mode_model-in-router.toml"')
+    s2, _ = post(r, nocheck, HEADERS)
+    check("no subscription: the no-check-model placeholder is refused, never sent on", s2 == 400 and len(records(f"{tmp}/proxy")) == 1)
 finally:
     stop(procs)
 

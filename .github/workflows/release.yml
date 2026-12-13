@@ -33,10 +33,10 @@ jobs:
       - name: Package
         run: |
           dir="ccp-linux-${{ matrix.arch }}"
-          mkdir -p "$dir/examples" "$dir/commands"
+          mkdir -p "$dir/examples"
           cp "target/${{ matrix.target }}/release/ccp-router" ccp README.md LICENSE "$dir/"
           cp examples/router.toml examples/ccp-router.service "$dir/examples/"
-          cp commands/fast-gpt.md "$dir/commands/"
+          cp -R plugin "$dir/"
           "$dir/ccp-router" addr >/dev/null
           tar -czf "$dir.tar.gz" "$dir"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

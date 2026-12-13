@@ -26,11 +26,31 @@ Claude Code ──> ccp-router (localhost) ──┬─ claude-* ids ──> api
 |---|---|
 | Subscription limit | `on_limit`: `deny` (default, nothing changes), `api-key` (same model as `api/claude-…` on the proxy), or any proxy model. Switches back at the reset time Anthropic sends. |
 | Long tool lists | Claude Code sends every MCP tool to models it doesn't know (often hundreds). OpenAI-style APIs take at most 128, so `max_tools` trims per prefix: Claude Code's own tools first, then tools already used, then the MCP servers in `keep_mcp`. |
-| Fast mode | Claude Code's `/fast` is Anthropic-only, so ccp adds `/fast-gpt`: it switches Fast mode on or off for the current session. In that session, models listed in `fast` go out with `speed: "fast"`, which CLIProxyAPI turns into OpenAI's priority tier (Codex's Fast mode). For one scripted run, add `:fast` to the model id: `ccp -p … --model gpt/gpt-6:fast`. |
+| Fast mode | Claude Code's `/fast` is Anthropic-only, so ccp's plugin (which `ccp` loads) adds `/fast-gpt`: it runs locally, not through the model, and switches Fast mode on or off for the current session. In that session, models listed in `fast` go out with `speed: "fast"`, which CLIProxyAPI turns into OpenAI's priority tier (Codex's Fast mode). For one scripted run, add `:fast` to the model id: `ccp -p … --model gpt/gpt-6:fast`. |
 | Deferred tools | Tools sent with `defer_loading` are dropped until the model finds them; `tool_reference` blocks become plain text, since only Anthropic expands them. |
 | Your default model | `/model` + Enter saves the pick for plain `claude` too. `ccp` puts the old default back on exit if a proxy model was saved. Press `s` in the picker to switch for the session only. |
 | Terminals and resuming | `ccp` hands its process over to `claude`, so tmux and similar tools see `claude` running. Sessions get `CCP=1` in their environment, so a tool that resumes them later can use `ccp --resume`, not `claude --resume`. |
 | Auto mode | Claude turns get Anthropic's server-side check. Other models fall back to Claude Code's own check (a Sonnet call on your subscription) while Anthropic still offers it; after that, risky actions ask first. |
+| No Claude subscription | `subscription = false`: Anthropic's own models leave `/model` and Claude Code runs with no login. See below. |
+
+## Without a Claude subscription
+
+Set `subscription = false` in `router.toml` (the installer asks). Then:
+
+- `/model` shows only your proxy's models, and Claude Code starts without a Claude login.
+- `default_model` is the proxy model Claude Code uses wherever it would pick a Claude model itself:
+  the model a new session starts on, background tasks such as titles, and subagents.
+- `auto_mode_model` is the proxy model that runs auto mode's safety check, which decides whether an
+  action can run without asking you. Pick a capable model: a weak one lets through actions Claude's
+  check would block. Without one, auto mode denies each action it checks instead of running it; use
+  Manual or Accept edits mode.
+- Anthropic's server-side review is off (it needs a Claude login). Claude Code warns that its own
+  check, the one `auto_mode_model` runs, is going away:
+
+  > Auto mode's built-in safety check ends by February 16, 2027. After that,
+  > CLAUDE_CODE_AUTO_MODE_SERVER=0 won't work, and the server's check will judge each action that
+  > needs a check. To avoid that check for most actions, use Manual or Accept edits mode. If that
+  > check isn't available here, actions that need a check won't run.
 
 ## Rules it keeps
 

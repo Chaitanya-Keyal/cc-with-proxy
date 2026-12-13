@@ -9,8 +9,17 @@ set -euo pipefail
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/ccp"
 SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 mkdir -p "$CACHE"
+# ccp's Claude Code plugin (/fast-gpt): next to this script in a clone, else where install.sh put it.
+here=$(dirname "$(readlink -f "$0")")
+PLUGIN="$here/plugin"
+[ -d "$PLUGIN" ] || PLUGIN="${XDG_DATA_HOME:-$HOME/.local/share}/ccp/plugin"
+plugin_args=()
+[ -f "$PLUGIN/.claude-plugin/plugin.json" ] && plugin_args=(--plugin-dir "$PLUGIN")
 
 addr=$(ccp-router addr)
+# Extra environment for Claude Code from router.toml (without a Claude subscription: no login, no
+# server-side review, auto mode's check model).
+mapfile -t launch_env < <(ccp-router env)
 up() { curl -s -m 1 -o /dev/null "http://$addr/_ccp/status"; }
 wait_up() { for _ in $(seq 1 15); do up && return 0; sleep 0.2; done; return 1; }
 if ! up; then
@@ -70,5 +79,5 @@ pid=$$
 
 # CCP=1 marks the session as a ccp one, for tools that resume it later (resume with ccp, not claude).
 exec env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
-  CCP=1 ANTHROPIC_BASE_URL="http://$addr" \
-  claude --settings "$CACHE/picker.json" "$@"
+  CCP=1 ANTHROPIC_BASE_URL="http://$addr" "${launch_env[@]}" \
+  claude --settings "$CACHE/picker.json" "${plugin_args[@]}" "$@"

@@ -19,6 +19,7 @@ REPO="Chaitanya-Keyal/cc-with-proxy"
 BIN_DIR="${CCP_BIN_DIR:-$HOME/.local/bin}"
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ccp"
 CMD_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/commands"   # Claude Code commands (/fast-gpt)
+PLUGIN_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ccp/plugin"   # ccp's Claude Code plugin (/fast-gpt)
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 FROM_SOURCE=0 VERSION="" SERVICE=1 UNINSTALL=0
 
@@ -55,6 +56,7 @@ if [ "$UNINSTALL" = 1 ]; then
   rm -f -- "$BIN_DIR/ccp" "$BIN_DIR/ccp-router"
   # The /fast-gpt command, only if it is still ccp's.
   if [ -f "$CMD_DIR/fast-gpt.md" ] && grep -qF "ccp-router fast" "$CMD_DIR/fast-gpt.md"; then rm -f -- "$CMD_DIR/fast-gpt.md"; fi
+  rm -rf -- "$PLUGIN_DIR"
   say "Removed ccp. Your settings are still in $CONF_DIR (delete it yourself if you want)."
   exit 0
 fi
@@ -109,14 +111,13 @@ mkdir -p "$BIN_DIR"
 install -m 755 "$ROUTER" "$BIN_DIR/ccp-router"
 install -m 755 "$SRC/ccp" "$BIN_DIR/ccp"
 say "Installed ccp and ccp-router in $BIN_DIR"
-# The /fast-gpt command (releases before it have none); leave a different command of the same name alone.
-if [ ! -f "$SRC/commands/fast-gpt.md" ]; then
-  :
-elif mkdir -p "$CMD_DIR" && { [ ! -e "$CMD_DIR/fast-gpt.md" ] || grep -qF "ccp-router fast" "$CMD_DIR/fast-gpt.md"; }; then
-  install -m 644 "$SRC/commands/fast-gpt.md" "$CMD_DIR/fast-gpt.md"
-  say "Added the /fast-gpt command to $CMD_DIR"
-else
-  warn "$CMD_DIR/fast-gpt.md exists and isn't ccp's; left it alone"
+# ccp's plugin (/fast-gpt), which ccp loads. v0.2.0 had a prompt-file command instead: remove it.
+if [ -f "$CMD_DIR/fast-gpt.md" ] && grep -qF "ccp-router fast" "$CMD_DIR/fast-gpt.md"; then rm -f -- "$CMD_DIR/fast-gpt.md"; fi
+if [ -f "$SRC/plugin/.claude-plugin/plugin.json" ]; then
+  rm -rf -- "$PLUGIN_DIR"
+  mkdir -p "$PLUGIN_DIR"
+  cp -R "$SRC/plugin/.claude-plugin" "$SRC/plugin/hooks" "$PLUGIN_DIR/"
+  rm -rf -- "$PLUGIN_DIR/.claude-plugin/types"
 fi
 
 # 3. Settings, the first time only.
@@ -124,6 +125,15 @@ mkdir -p "$CONF_DIR"
 install -m 644 "$SRC/examples/router.toml" "$CONF_DIR/router.example.toml"
 if [ ! -f "$CONF_DIR/router.toml" ]; then
   URL=$(ask "Model proxy URL [http://127.0.0.1:8317]: " "http://127.0.0.1:8317")
+  NO_SUB=""
+  case "$(ask "Do you sign in to Claude Code with a Claude subscription (Pro, Max, Team)? [Y/n] " y)" in
+    [nN]*)
+      DEFAULT_MODEL=$(ask "Proxy model Claude Code uses by default and for background tasks (e.g. gpt/gpt-6): " "")
+      AUTO_MODEL=$(ask "Proxy model for auto mode's safety check (Enter for none: auto mode then denies instead of approving): " "")
+      NO_SUB="subscription = false
+default_model = \"$DEFAULT_MODEL\"
+${AUTO_MODEL:+auto_mode_model = \"$AUTO_MODEL\"}" ;;
+  esac
   umask 077
   cat > "$CONF_DIR/router.toml" <<EOF
 # ccp settings. Every option is explained in router.example.toml next to this file.
@@ -131,6 +141,7 @@ if [ ! -f "$CONF_DIR/router.toml" ]; then
 proxy_url = "${URL%/}"
 proxy_key_file = "$CONF_DIR/proxy-key"
 on_limit = "deny"
+$NO_SUB
 EOF
   umask 022
   say "Wrote $CONF_DIR/router.toml"

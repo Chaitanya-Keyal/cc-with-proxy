@@ -9,14 +9,17 @@
 //! * When Anthropic says the subscription limit is reached, `on_limit` decides what happens until
 //!   the reset: `deny` (default, nothing changes), `api-key` (use `<api_prefix><model>` on the
 //!   proxy) or a proxy model id.
+//! * Without a Claude subscription (`subscription = false`): Claude ids go to `default_model` on the
+//!   proxy, Anthropic's own rows leave the picker, and `ccp-router env` tells `ccp` how to start
+//!   Claude Code without a login (no server-side review, auto mode's check model).
 //! * Fast mode: in a session switched on with `ccp-router fast <session>` (the `/fast-gpt`
 //!   command), models listed in `fast` go out with `speed: "fast"`, which CLIProxyAPI sends to
 //!   OpenAI as the priority tier (Codex's Fast mode). A proxy id ending in `:fast` does the same
 //!   for one request, e.g. `ccp -p … --model gpt/gpt-6:fast`.
 //!
 //! Subcommands: `serve` (default), `picker <out.json>` (write Claude Code `modelPicker` settings
-//! from the proxy's model list), `fast <session-id>` (switch Fast mode for a session), `addr`,
-//! `check`.
+//! from the proxy's model list), `fast <session-id>` (switch Fast mode for a session), `env`
+//! (environment for Claude Code, one `KEY=value` per line), `addr`, `check`.
 
 use std::{
     collections::HashMap,
@@ -56,7 +59,16 @@ struct Config {
     proxy_url: String,
     /// File holding this machine's client key for the proxy.
     proxy_key_file: String,
-    /// "deny" | "api-key" | "<prefixed proxy model id>"
+    /// Whether Claude Code is signed in with a Claude subscription. Without one, Claude ids go to
+    /// `default_model` and Anthropic's own rows leave the picker.
+    subscription: bool,
+    /// Without a subscription: the proxy model Claude Code uses wherever it would pick a Claude
+    /// model itself (its starting model, background tasks, subagents).
+    default_model: String,
+    /// Model for auto mode's safety check (CLAUDE_CODE_AUTO_MODE_MODEL). Without a subscription
+    /// and unset, auto mode gets a check model that always fails, so it denies instead of approving.
+    auto_mode_model: String,
+    /// With a subscription: "deny" | "api-key" | "<prefixed proxy model id>"
     on_limit: String,
     /// Prefix of the proxy's API-key Claude models, used by on_limit = "api-key".
     api_prefix: String,
@@ -121,6 +133,9 @@ impl Default for Config {
             anthropic_url: "https://api.anthropic.com".into(),
             proxy_url: "http://127.0.0.1:8317".into(),
             proxy_key_file: "~/.config/ccp/proxy-key".into(),
+            subscription: true,
+            default_model: String::new(),
+            auto_mode_model: String::new(),
             on_limit: "deny".into(),
             api_prefix: "api/".into(),
             classes: HashMap::new(),
@@ -159,13 +174,50 @@ fn config_path() -> PathBuf {
     base.join("ccp/router.toml")
 }
 
+/// Check model ccp gives auto mode when none is set: the router refuses it, so checks fail closed.
+const NO_CHECK_MODEL: &str = "ccp/no-auto-mode-model-set-auto_mode_model-in-router.toml";
+
 fn load_config() -> Result<Config, String> {
     let path = config_path();
-    match std::fs::read_to_string(&path) {
-        Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+    let cfg: Config = match std::fs::read_to_string(&path) {
+        Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    validate(&cfg).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(cfg)
+}
+
+fn validate(cfg: &Config) -> Result<(), String> {
+    if !cfg.subscription && !cfg.default_model.contains('/') {
+        return Err("without a subscription, set default_model to a proxy model id (e.g. gpt/gpt-6)".into());
     }
+    if !cfg.subscription && !cfg.auto_mode_model.is_empty() && !cfg.auto_mode_model.contains('/') {
+        return Err("without a subscription, auto_mode_model must be a proxy model id".into());
+    }
+    Ok(())
+}
+
+/// Environment for Claude Code, for `ccp` to pass on. Empty with a subscription unless
+/// `auto_mode_model` is set.
+fn launch_env(cfg: &Config) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if !cfg.subscription {
+        // Any token stops Claude Code asking for a login; the router never sends it anywhere.
+        env.push(("ANTHROPIC_AUTH_TOKEN".into(), "ccp-no-subscription".into()));
+        // Anthropic's server-side review needs a Claude login.
+        env.push(("CLAUDE_CODE_AUTO_MODE_SERVER".into(), "0".into()));
+        env.push(("ANTHROPIC_DEFAULT_MODEL".into(), cfg.default_model.clone()));
+    }
+    let check = match (cfg.auto_mode_model.as_str(), cfg.subscription) {
+        ("", true) => None, // Claude Code's default check model, on the subscription
+        ("", false) => Some(NO_CHECK_MODEL.to_string()),
+        (m, _) => Some(m.to_string()),
+    };
+    if let Some(m) = check {
+        env.push(("CLAUDE_CODE_AUTO_MODE_MODEL".into(), m));
+    }
+    env
 }
 
 fn read_key(cfg: &Config) -> Result<String, String> {
@@ -242,6 +294,9 @@ fn decide(cfg: &Config, model: Option<&str>, class: Option<&str>, paused: bool) 
         }
     if let Some(target) = class.and_then(|c| cfg.classes.get(c)) {
         return Route::Proxy(target.clone());
+    }
+    if !cfg.subscription && model.is_some() {
+        return Route::Proxy(cfg.default_model.clone());
     }
     match (model, paused, cfg.on_limit.as_str()) {
         (Some(m), true, "api-key") => Route::Proxy(format!("{}{}", cfg.api_prefix, m)),
@@ -469,9 +524,15 @@ async fn handle(req: Request<Incoming>, st: Arc<State>) -> Result<Response<Body>
     };
 
     let resp = match &route {
+        Route::Proxy(m) if m == NO_CHECK_MODEL => error_response(
+            StatusCode::BAD_REQUEST,
+            "auto mode has no safety-check model: set auto_mode_model in ccp's router.toml, or use Manual mode",
+        ),
         Route::Anthropic => match upstream_uri(&st.cfg.anthropic_url, &path) {
             Ok(uri) => {
-                let headers = copy_headers(&parts.headers, &[]);
+                // Without a subscription only model-less calls get here; send no credentials.
+                let drop: &[&str] = if st.cfg.subscription { &[] } else { &["authorization", "x-api-key", "cookie"] };
+                let headers = copy_headers(&parts.headers, drop);
                 let r = send(&st, parts.method.clone(), uri, headers, bytes).await;
                 watch_limit(&st, &r);
                 r
@@ -499,6 +560,7 @@ async fn handle(req: Request<Incoming>, st: Arc<State>) -> Result<Response<Body>
 
     let where_ = match &route {
         Route::Anthropic => "anthropic".to_string(),
+        Route::Proxy(m) if m == NO_CHECK_MODEL => "refused (no auto_mode_model)".to_string(),
         Route::Proxy(m) if fast => format!("proxy {m} (fast)"),
         Route::Proxy(m) => format!("proxy {m}"),
     };
@@ -534,7 +596,7 @@ async fn internal(cmd: &str, method: &Method, st: &State) -> Response<Body> {
     }
     match cmd {
         "status" => {
-            let body = json!({"paused_until": st.paused(), "on_limit": st.cfg.on_limit, "proxy_url": st.cfg.proxy_url});
+            let body = json!({"paused_until": st.paused(), "subscription": st.cfg.subscription, "on_limit": st.cfg.on_limit, "proxy_url": st.cfg.proxy_url});
             let mut r = Response::new(full(Bytes::from(body.to_string())));
             r.headers_mut().insert("content-type", HeaderValue::from_static("application/json"));
             r
@@ -609,7 +671,8 @@ fn build_picker(cfg: &Config, models: &[(String, String)]) -> Value {
         rows.push(((i, prefix), e.label.to_lowercase(), row));
     }
     rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    json!({"modelPicker": {"replaceBuiltInOptions": false, "options": rows.into_iter().map(|r| r.2).collect::<Vec<_>>()}})
+    // Without a subscription Claude Code's own rows (Opus, Sonnet, ...) would only be default_model.
+    json!({"modelPicker": {"replaceBuiltInOptions": !cfg.subscription, "options": rows.into_iter().map(|r| r.2).collect::<Vec<_>>()}})
 }
 
 // ---------------------------------------------------------------- main
@@ -643,6 +706,11 @@ async fn main() {
             println!("config ok: {}", config_path().display());
         }
         Some("addr") => println!("{}", cfg.listen),
+        Some("env") => {
+            for (k, v) in launch_env(&cfg) {
+                println!("{k}={v}");
+            }
+        }
         Some("fast") => {
             let session = args.get(1).filter(|s| !s.is_empty()).unwrap_or_else(|| die("usage: ccp-router fast <session-id>"));
             let c = client();
@@ -664,7 +732,7 @@ async fn main() {
                 _ => println!("Fast mode off for this session"),
             }
         }
-        Some(other) => die(&format!("unknown command {other}; use serve, picker <out.json>, fast <session-id>, addr or check")),
+        Some(other) => die(&format!("unknown command {other}; use serve, picker <out.json>, fast <session-id>, env, addr or check")),
     }
 }
 
@@ -681,7 +749,7 @@ async fn serve(cfg: Config) {
         die("listen must be a loopback address");
     }
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));
-    eprintln!("ccp-router listening on {addr}; proxy {}; on_limit {}", cfg.proxy_url, cfg.on_limit);
+    eprintln!("ccp-router listening on {addr}; proxy {}; subscription {}; on_limit {}", cfg.proxy_url, cfg.subscription, cfg.on_limit);
     let st = Arc::new(State {
         cfg,
         proxy_key,
@@ -736,6 +804,30 @@ mod tests {
         assert_eq!(decide(&c, Some("claude-haiku-5-5"), None, true), Route::Proxy("local/qwen3".into()));
         // a prefixed model is never rerouted
         assert_eq!(decide(&c, Some("gpt/gpt-6"), None, true), Route::Proxy("gpt/gpt-6".into()));
+    }
+
+    #[test]
+    fn no_subscription() {
+        let c = Config { subscription: false, default_model: "gpt/gpt-6".into(), ..Config::default() };
+        assert_eq!(decide(&c, Some("claude-haiku-5-5"), None, false), Route::Proxy("gpt/gpt-6".into()));
+        assert_eq!(decide(&c, Some("local/qwen3"), None, false), Route::Proxy("local/qwen3".into()));
+        assert_eq!(decide(&c, None, None, false), Route::Anthropic);
+        // launch environment
+        let get = |c: &Config, k: &str| launch_env(c).into_iter().find(|(n, _)| n == k).map(|(_, v)| v);
+        assert!(launch_env(&Config::default()).is_empty());
+        assert!(get(&c, "ANTHROPIC_AUTH_TOKEN").is_some());
+        assert_eq!(get(&c, "CLAUDE_CODE_AUTO_MODE_SERVER").as_deref(), Some("0"));
+        assert_eq!(get(&c, "ANTHROPIC_DEFAULT_MODEL").as_deref(), Some("gpt/gpt-6"));
+        assert_eq!(get(&c, "CLAUDE_CODE_AUTO_MODE_MODEL").as_deref(), Some(NO_CHECK_MODEL));
+        let m = Config { auto_mode_model: "gpt/gpt-6-mini".into(), ..c.clone() };
+        assert_eq!(get(&m, "CLAUDE_CODE_AUTO_MODE_MODEL").as_deref(), Some("gpt/gpt-6-mini"));
+        // settings that can't work
+        assert!(validate(&m).is_ok());
+        assert!(validate(&Config { subscription: false, ..Config::default() }).is_err());
+        assert!(validate(&Config { auto_mode_model: "claude-sonnet-5".into(), ..c.clone() }).is_err());
+        // the picker drops Anthropic's own rows without a subscription
+        assert_eq!(build_picker(&c, &[])["modelPicker"]["replaceBuiltInOptions"], true);
+        assert_eq!(build_picker(&Config::default(), &[])["modelPicker"]["replaceBuiltInOptions"], false);
     }
 
     #[test]
