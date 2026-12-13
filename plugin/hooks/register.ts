@@ -1,25 +1,548 @@
-import type { Register } from 'claude-code'
+// ccp's Claude Code mod, on in every session once its options (the proxy's URL and key) are set. It:
+//   - keeps /model's list of proxy models (`modelPicker` in ~/.claude/settings.json) in step with
+//     the proxy, at each session start
+//   - sends each model request for a proxy model (<source>/<model>) to your model proxy, with the
+//     proxy's key; Claude requests go to Anthropic untouched (Claude Code drops its own login from
+//     any request sent elsewhere, so the proxy never sees it)
+//   - switches Claude requests to `on_limit` once Anthropic says the subscription limit is reached
+//   - answers /fast on proxy models (OpenAI's priority tier) and /usage (Claude, ChatGPT and proxy)
+import type { EngineInterface, PluginOptions, Register } from 'claude-code'
+import {
+  type ClaudeLimits,
+  type Config,
+  type ModelPicker,
+  NO_CHECK_MODEL,
+  NO_LOGIN_TOKEN,
+  buildPicker,
+  checkModel,
+  checkerChain,
+  claudeLimitsFrom,
+  decide,
+  errorResponse,
+  glob,
+  isFast,
+  limitFrom,
+  managedEnv,
+  modelsFrom,
+  parseConfig,
+  planSettings,
+  provider,
+  proxyBody,
+  proxyHeaders,
+  proxyReset,
+  routeChain,
+  removeSettings,
+  until,
+} from './core'
+import { parseToml } from './toml'
 
-// /fast-gpt switches Fast mode (OpenAI's priority tier) on or off for this session in ccp-router.
-// It runs here, not through the model: the answer is shown to you and goes in no request.
-export const register: Register = on => {
-  on('session.start', async ($, e, next) => {
-    await $.command.register({
-      name: 'fast-gpt',
-      description: 'Turn Fast mode (OpenAI priority tier) on or off for this session',
+const PAUSED_KEY = 'paused_until'
+const LIMITS_KEY = 'claude_limits'
+/** The environment ccp last put in settings.json, so it can take back what it no longer needs. */
+const ENV_KEY = 'settings_env'
+const LOG_LINES = 300
+
+// Per load of the module (a reload starts over, which is fine: everything here is re-read).
+const st = {
+  options: {} as PluginOptions,
+  loading: undefined as Promise<Config | null> | undefined,
+  syncing: undefined as Promise<string> | undefined,
+  key: '',
+  sessionId: '',
+  settingsPath: '',
+  loadError: '',
+  proxyOnly: false,
+  lines: [] as string[],
+  routeLabel: undefined as string | undefined,
+  routeTimer: undefined as ReturnType<EngineInterface['clock']['every']> | undefined,
+}
+
+/** ccp's settings, read once. null: ccp isn't set up here, or its settings didn't load (loadError). */
+function load($: EngineInterface): Promise<Config | null> {
+  st.loading ??= readConfig($)
+  return st.loading
+}
+
+async function readConfig($: EngineInterface): Promise<Config | null> {
+  const url = typeof st.options.proxy_url === 'string' ? st.options.proxy_url.trim() : ''
+  st.key = typeof st.options.proxy_key === 'string' ? st.options.proxy_key.trim() : ''
+  const home = (await $.env.get('HOME')) ?? ''
+  const configHome = (await $.env.get('XDG_CONFIG_HOME')) || `${home}/.config`
+  const cacheHome = (await $.env.get('XDG_CACHE_HOME')) || `${home}/.cache`
+  st.settingsPath = `${(await $.env.get('CLAUDE_CONFIG_DIR')) || `${home}/.claude`}/settings.json`
+  st.proxyOnly = (await $.env.get('ANTHROPIC_AUTH_TOKEN')) === NO_LOGIN_TOKEN
+  // Read the routing policy even if a required connection value was cleared.
+  const path = (await $.env.get('CCP_CONFIG')) || `${configHome}/ccp/config.toml`
+  try {
+    const raw = (await $.fs.exists(path)) ? parseToml(await $.fs.read(path)) : {}
+    st.proxyOnly ||= raw.subscription === false
+    if (!url || !st.key) {
+      if (st.proxyOnly) st.loadError = 'Configure the proxy URL and client key before using no-subscription mode'
+      return null
+    }
+    const cfg = parseConfig(raw, url, `${cacheHome}/ccp`)
+    st.sessionId = await $.session.id()
+    return cfg
+  } catch (err) {
+    st.loadError = `${path}: ${err instanceof Error ? err.message : String(err)}`
+    return null
+  }
+}
+
+/** One line per request, kept in ~/.cache/ccp/log/<session>.log (the last LOG_LINES) and the debug log. */
+function log($: EngineInterface, cfg: Config, line: string): void {
+  st.lines.push(`${new Date().toISOString().slice(11, 19)} ${line}`)
+  if (st.lines.length > LOG_LINES) st.lines.splice(0, st.lines.length - LOG_LINES)
+  $.ui.log(line, { to: 'debug' })
+  if (st.sessionId) $.fs.write(`${cfg.state_dir}/log/${st.sessionId}.log`, st.lines.join('\n') + '\n').catch(() => {})
+}
+
+/**
+ * Change settings.json: `change` gets what's there and answers the new settings, or null for no
+ * change. The new file is written beside it and moved into place in one step, so Claude Code never
+ * reads it half written; if the file changed meanwhile, it starts over. A link is followed.
+ */
+async function editSettings($: EngineInterface, change: (s: Record<string, any>) => Record<string, any> | null): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let path = st.settingsPath
+    let before: { version?: number; mtimeMs: number } = { version: 0, mtimeMs: 0 }
+    let current: Record<string, any> = {}
+    if (await $.fs.exists(path)) {
+      const info = await $.fs.stat(path)
+      if (info.isLink && info.realPath) path = info.realPath
+      before = await $.fs.stat(path)
+      const text = await $.fs.read(path)
+      current = text.trim() ? JSON.parse(text) : {}
+    }
+    const next = change(current)
+    if (!next) return false
+    const tmp = `${path}.ccp-${st.sessionId || 'new'}`
+    await $.fs.write(tmp, JSON.stringify(next, null, 2) + '\n')
+    const now = (await $.fs.exists(path)) ? await $.fs.stat(path) : { version: 0, mtimeMs: 0 }
+    if (now.version === before.version && now.mtimeMs === before.mtimeMs) {
+      await $.fs.rename(tmp, path)
+      return true
+    }
+    await $.fs.remove(tmp).catch(() => {})
+  }
+  throw new Error(`${st.settingsPath} kept changing; ccp will try again next session`)
+}
+
+/**
+ * Bring ccp's parts of settings.json up to date: /model's list from the proxy (kept as it was when
+ * the proxy doesn't answer) and the environment Claude Code needs. Answers a line for /usage.
+ */
+async function syncSettings($: EngineInterface, cfg: Config): Promise<string> {
+  let picker: ModelPicker | undefined
+  let note: string
+  try {
+    const r = await $.http.fetch(cfg.proxy_url.replace(/\/+$/, '') + '/v1/models', {
+      headers: { 'x-api-key': st.key, 'anthropic-version': '2023-06-01' },
+      timeoutMs: 10000,
+      redirect: 'manual',
     })
+    if (!r.ok) throw new Error(`it answered ${r.status}`)
+    const models = modelsFrom(r.text)
+    picker = buildPicker(cfg, models)
+    note = `${picker.options.length} ${picker.options.length === 1 ? 'model' : 'models'} in /model`
+    for (const [id] of models) {
+      if (id.includes('claude-fable')) {
+        $.ui.log(`ccp: ${id}: Claude Code hides ids containing "claude-fable" on plans without Fable; give it another name on the proxy (e.g. fable-5-2)`)
+      }
+    }
+  } catch (err) {
+    note = `not answering (${err instanceof Error ? err.message : String(err)}); /model keeps its last list`
+    $.ui.log(`ccp: couldn't refresh /model from ${cfg.proxy_url}: ${note}`)
+  }
+  try {
+    const env = managedEnv(cfg)
+    const last = ((await $.store.get(ENV_KEY)) ?? {}) as Record<string, string>
+    const previous = await $.store.get('settings_picker') as ModelPicker | undefined
+    let plan: ReturnType<typeof planSettings> | undefined
+    await editSettings($, s => {
+      plan = planSettings(s, picker, env, last, previous)
+      return plan.settings
+    })
+    if (plan) {
+      if (plan.ownedPicker) await $.store.set('settings_picker', plan.ownedPicker)
+      else if (previous) await $.store.delete('settings_picker')
+      await $.store.set(ENV_KEY, plan.ownedEnv)
+    }
+  } catch (err) {
+    note += `; couldn't update ${st.settingsPath}: ${err instanceof Error ? err.message : String(err)}`
+    $.ui.log(`ccp: couldn't update ${st.settingsPath} (${err instanceof Error ? err.message : String(err)})`)
+  }
+  return note
+}
+
+/** Share in-flight requests; a later /usage retries a failed startup sync. */
+function refresh($: EngineInterface, cfg: Config): Promise<string> {
+  st.syncing ??= syncSettings($, cfg).finally(() => { st.syncing = undefined })
+  return st.syncing
+}
+
+/** Take ccp's parts back out of settings.json (install.sh --uninstall). */
+async function removeFromSettings($: EngineInterface): Promise<string> {
+  const last = ((await $.store.get(ENV_KEY)) ?? {}) as Record<string, string>
+  const picker = await $.store.get('settings_picker') as ModelPicker | undefined
+  const changed = await editSettings($, s => removeSettings(s, last, picker))
+  await $.store.delete('settings_picker')
+  await $.store.delete(ENV_KEY)
+  return changed ? `Removed ccp's /model list and settings from ${st.settingsPath}` : `Nothing of ccp's in ${st.settingsPath}`
+}
+
+/** Old request logs and fast-mode markers go. */
+async function prune($: EngineInterface, dir: string, days: number): Promise<void> {
+  try {
+    for (const f of await $.fs.list(dir)) {
+      if (f.kind === 'file' && f.mtimeMs < Date.now() - days * 86400_000) await $.fs.remove(`${dir}/${f.name}`)
+    }
+  } catch {}
+}
+
+/** Fast mode is on for a session while this file exists (status lines read it too). */
+function fastFile(cfg: Config): string {
+  return `${cfg.state_dir}/fast/${st.sessionId}`
+}
+
+async function fastOn($: EngineInterface, cfg: Config): Promise<boolean> {
+  return !!st.sessionId && (await $.fs.exists(fastFile(cfg)))
+}
+
+const PROXY_PAUSE = 'proxy_pause:'
+const CLAUDE_CHECK_PAUSE = 'claude_checker_paused_until'
+function pauseKey(pool: string): string {
+  return pool === 'Claude' ? PAUSED_KEY : PROXY_PAUSE + pool
+}
+
+/** One reset timestamp per provider, shared across sessions. */
+async function pausedUntil($: EngineInterface, pool = 'Claude', checker = false): Promise<number> {
+  const v = await $.store.get(pauseKey(pool))
+  const shared = typeof v === 'number' ? v : 0
+  if (!checker || pool !== 'Claude') return shared
+  const local = await $.store.get(CLAUDE_CHECK_PAUSE)
+  return typeof local === 'number' ? Math.max(shared, local) : shared
+}
+
+/** Describe the next request's route, not a model's past response or verdict. */
+async function describeRoute($: EngineInterface, name: string, chain: string[], now: number, checker = false): Promise<string | undefined> {
+  const [primary, ...backups] = chain
+  if (!primary || (await pausedUntil($, provider(primary), checker)) <= now) return
+  for (const id of backups) {
+    if ((await pausedUntil($, provider(id), checker)) <= now) return `${name} fallback: ${primary} → ${id}`
+  }
+  return `${name}: ${primary} rate-limited; no fallback available`
+}
+
+async function routeNotices($: EngineInterface, cfg: Config, now: number, model?: string): Promise<string[]> {
+  const chat = routeChain(cfg, model ?? await $.session.model())
+  const checker = cfg.auto_mode_model
+  const localChecker = checker && checker === await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL')
+  const checks = localChecker ? checkerChain(cfg, checker) : []
+  const routes = await Promise.all([
+    describeRoute($, 'Chat', chat, now),
+    describeRoute($, 'Auto mode', checks, now, true),
+  ])
+  return routes.filter((line): line is string => line !== undefined)
+}
+
+/** Where every paused provider resets, plus the session's next route. */
+async function routingStatus($: EngineInterface, cfg: Config, now: number): Promise<string[]> {
+  const pools = ['Claude', ...(await $.store.keys()).filter(k => k.startsWith(PROXY_PAUSE)).map(k => k.slice(PROXY_PAUSE.length))]
+  const rows: string[] = []
+  for (const pool of pools) {
+    const reset = await pausedUntil($, pool)
+    if (reset <= now || (pool === 'Claude' && !cfg.subscription)) continue
+    rows.push(`  ${pool} limit reached, resets in ${until(reset, now)}`)
+  }
+  const checkerReset = await $.store.get(CLAUDE_CHECK_PAUSE)
+  if (cfg.subscription && typeof checkerReset === 'number' && checkerReset > now) {
+    rows.push(`  Claude checker limit reached, resets in ${until(checkerReset, now)}`)
+  }
+  return rows.length ? ['', 'Rate limits', ...rows] : []
+}
+
+/** Where the current model's requests go: a proxy id, or null for Anthropic. */
+async function target($: EngineInterface, cfg: Config): Promise<string | null> {
+  return decide(cfg, await $.session.model(), false)
+}
+
+async function noteRoute($: EngineInterface, cfg: Config, model?: string): Promise<void> {
+  const label = (await routeNotices($, cfg, Math.floor(Date.now() / 1000), model)).join('  |  ') || undefined
+  if (st.routeLabel === label) return
+  st.routeLabel = label
+  $.ui.status(label)
+}
+
+function parseRequestBody(raw: unknown) {
+  try {
+    return typeof raw === 'string' ? JSON.parse(raw) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function modelEndpoint(url: string): boolean {
+  return /\/v1\/messages(?:\/count_tokens)?\/?(?:\?|$)/.test(url)
+}
+
+export const register: Register = (on, options) => {
+  st.options = options
+  on('session.start', async ($, e, next) => {
+    const cfg = await load($)
+    if ((await $.env.get('CCP_UNINSTALL')) === '1') {
+      st.syncing = removeFromSettings($)
+    } else if (cfg) {
+      void refresh($, cfg)
+      prune($, `${cfg.state_dir}/log`, 7)
+      prune($, `${cfg.state_dir}/fast`, 30)
+      await noteRoute($, cfg).catch(() => {})
+      // Cooldowns are shared and can expire while this session is idle.
+      st.routeTimer ??= $.clock.every(15_000, () => { void noteRoute($, cfg).catch(() => {}) })
+    }
+    if (st.loadError) $.ui.log(`ccp: ${st.loadError}; proxy models won't work until it's fixed`)
     return next(e)
   })
 
-  on('command.run', { command: 'fast-gpt' }, async $ => {
-    const id = await $.session.id()
-    let text: string
-    try {
-      const r = await $.process.run(['ccp-router', 'fast', id])
-      text = (r.exitCode === 0 ? r.stdout : r.stderr).trim() || 'ccp-router gave no answer'
-    } catch (err) {
-      text = `couldn't run ccp-router: ${String(err)}`
+  // Leave the verdict to Claude Code. Never substitute the chat fallback for
+  // the classifier, even if the classifier is the first call to get a 429.
+  let checksInFlight = 0
+  let checkerInFlight = ''
+  on('tool.judge', async ($, e, next) => {
+    const cfg = await load($)
+    if (!cfg) return st.loadError ? { decision: 'deny', reason: st.loadError } : next(e)
+    const checker = checkModel(cfg, (await pausedUntil($)) > Date.now() / 1000)
+    if (checker === NO_CHECK_MODEL || (checker && checker !== await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL'))) {
+      return { decision: 'deny', reason: 'No active proxy safety checker. Set auto_mode_model in config.toml and restart Claude Code, or use Manual mode.' }
     }
-    return { text, isTextDisplayOnly: true }
+    checkerInFlight = cfg.auto_mode_fallbacks.length && cfg.auto_mode_model === await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL')
+      ? cfg.auto_mode_model : ''
+    checksInFlight++
+    try {
+      return await next(e)
+    } finally {
+      if (--checksInFlight === 0) checkerInFlight = ''
+    }
+  }).catch(() => ({ decision: 'deny', reason: 'Could not verify the auto-mode checker.' }))
+
+  // ------------------------------------------------------------ model requests
+
+  on('http.fetch', async ($, e, next) => {
+    if (next.origin.plugin !== 'engine') return next(e)
+    const cfg = await load($)
+    const init = e.init ?? {}
+    const body = parseRequestBody(init.body)
+    const model = typeof body?.model === 'string' ? body.model : undefined
+    const isModelTraffic = !!model || modelEndpoint(e.url)
+    if (!cfg) {
+      // An invalid routing policy must never send conversation data to the original upstream.
+      return isModelTraffic && st.loadError ? { value: errorResponse(400, st.loadError) } : next(e)
+    }
+    if (!model) {
+      return isModelTraffic && st.proxyOnly
+        ? { value: errorResponse(400, 'Cannot route a model request without a model id in no-subscription mode') }
+        : next(e)
+    }
+    const headers: Record<string, string> = init.headers ?? {}
+    const path = e.url.replace(/^https?:\/\/[^/]+/, '')
+    const method = init.method ?? 'GET'
+    const started = Date.now()
+    const now = () => Math.floor(Date.now() / 1000)
+    const judging = checksInFlight > 0 && body.stream !== true
+    // The request-class header is redacted. Only extend the explicitly configured
+    // checker request while Claude Code is judging; never redirect a chat stream.
+    const isChecker = judging && model === checkerInFlight && method === 'POST'
+      && path.split('?')[0] === '/v1/messages' && body.stream !== true && !body.tools?.length
+    const chain = isChecker ? checkerChain(cfg, model) : judging
+      ? [decide(cfg, model, (await pausedUntil($)) > now(), true) ?? model]
+      : routeChain(cfg, model)
+
+    const send = async (to: string) => {
+      if (to === NO_CHECK_MODEL) {
+        log($, cfg, `${method} ${path} model=${model ?? '-'} -> refused (no auto_mode_model)`)
+        return {
+          value: errorResponse(400, 'auto mode has no safety-check model: set auto_mode_model in ~/.config/ccp/config.toml, or use Manual mode'),
+        }
+      }
+      // Every attempt starts from the engine's original request. Only change the
+      // model on the way back to Claude: no proxy key, speed or tool trimming.
+      if (provider(to) === 'Claude') {
+        if (st.proxyOnly) return { value: errorResponse(400, 'Restart Claude Code to activate subscription routing') }
+        return next(to === model ? e : {
+          ...e, init: { ...init, body: JSON.stringify({ ...body, model: to }), compress: undefined },
+        })
+      }
+      const fast = !judging && isFast(cfg, to, await fastOn($, cfg))
+      const isObject = body && typeof body === 'object' && !Array.isArray(body)
+      const out = isObject ? JSON.stringify(proxyBody(body, to, cfg, fast, s => log($, cfg, s))) : init.body
+      const r = await next({
+        ...e,
+        url: cfg.proxy_url.replace(/\/+$/, '') + path,
+        init: { ...init, headers: proxyHeaders(headers, st.key, st.sessionId), body: out, compress: undefined },
+      })
+      log($, cfg, `${method} ${path} model=${model ?? '-'} -> proxy ${to}${fast ? ' (fast)' : ''} ${r?.value?.status ?? '?'} ${Date.now() - started}ms`)
+      return r
+    }
+
+    let last
+    for (const to of chain) {
+      const pool = provider(to)
+      const paused = await pausedUntil($, pool, isChecker)
+      // With no alternative, let the provider return its own response. In particular,
+      // never route a classifier request to a chat fallback.
+      if (chain.length > 1 && paused > now()) continue
+      if (next.signal.aborted) break
+      const r = await send(to)
+      const res = r?.value
+      if (!res) return r
+      const h = res.headers ?? {}
+      if (pool === 'Claude') {
+        log($, cfg, `${method} ${path} model=${model} -> anthropic ${to} ${res.status} ${Date.now() - started}ms`)
+        const limits = claudeLimitsFrom(h, now())
+        if (limits) $.store.set(LIMITS_KEY, limits).catch(() => {})
+      }
+      // An engine response can have isStreaming even for a 429. Inspect only
+      // its initial status and headers. Never retry a successful stream.
+      if (res.status !== 429) {
+        if (res.ok && paused > now()) {
+          await $.store.delete(pauseKey(pool)).catch(() => {})
+          await noteRoute($, cfg).catch(() => {})
+        }
+        return r
+      }
+      const subscriptionReset = pool === 'Claude' ? limitFrom(res.status, h, now()) : null
+      // A plain Claude 429 can throttle the classifier without exhausting the
+      // plan. Keep that cooldown separate so chat isn't sent elsewhere.
+      const checkerThrottle = pool === 'Claude' && !subscriptionReset && isChecker
+      const reset = pool !== 'Claude' || checkerThrottle ? proxyReset(h, now()) : subscriptionReset
+      if (reset === null) return r
+      if (reset > now()) {
+        await $.store.set(checkerThrottle ? CLAUDE_CHECK_PAUSE : pauseKey(pool), reset).catch(() => {})
+        log($, cfg, `${pool}${checkerThrottle ? ' checker' : ''} limit reached for ${until(reset, now())}`)
+        await noteRoute($, cfg).catch(() => {})
+      }
+      last = r
+    }
+    return last ?? { value: errorResponse(429, `All providers for ${model} are rate limited; see /usage`) }
+  }).catch(async ($, e, next) => {
+    // The hook above failed. Past its send, keep what came back; before it, a request for a proxy
+    // model is refused here rather than sent on to Anthropic as it stands.
+    if (next.called || next.origin.plugin !== 'engine') return next(e)
+    const model = parseRequestBody(e.init?.body)?.model
+    const isModelTraffic = typeof model === 'string' || modelEndpoint(e.url)
+    const proxyModel = typeof model === 'string' && model.includes('/')
+    const proxyOnly = st.proxyOnly || (isModelTraffic && await $.env.get('ANTHROPIC_AUTH_TOKEN') === NO_LOGIN_TOKEN)
+    if (!proxyModel && !(isModelTraffic && (proxyOnly || st.loadError))) return next(e)
+    return { value: errorResponse(502, `ccp's mod failed (${next.error?.kind ?? 'error'}), so this request wasn't sent; see claude --debug`) }
   })
+
+  // ------------------------------------------------------------ /fast
+
+  on('command.run', { command: 'fast' }, async ($, e, next) => {
+    const cfg = await load($)
+    if (!cfg) return next(e)
+    const to = await target($, cfg)
+    if (to === null) return next(e) // a Claude model: Claude Code's own fast mode
+    const show = (text: string) => ({ text, isTextDisplayOnly: true as const })
+    if (!cfg.fast.length) return show('Fast mode: no models listed under `fast` in ~/.config/ccp/config.toml')
+    const arg = e.args.trim().toLowerCase()
+    if (arg && arg !== 'on' && arg !== 'off') return show('Usage: /fast [on | off]')
+    const wasOn = await fastOn($, cfg)
+    const turnOn = arg === 'on' ? true : arg === 'off' ? false : !wasOn
+    if (turnOn) await $.fs.write(fastFile(cfg), JSON.stringify(cfg.fast) + '\n')
+    else if (wasOn) await $.fs.remove(fastFile(cfg))
+    if (!turnOn) return show('Fast mode off')
+    const here = cfg.fast.some(f => glob(f, to)) ? '' : ` (not ${to}: add it to \`fast\` in ~/.config/ccp/config.toml)`
+    return show(`Fast mode on: ${cfg.fast.join(', ')} use OpenAI's priority tier (faster, uses more of your plan)${here}`)
+  }).catch(($, e, next) =>
+    next.called ? next(e) : { text: `ccp's /fast failed (${next.error?.kind ?? 'error'}); see claude --debug`, isTextDisplayOnly: true },
+  )
+
+  on('command.describe', { command: 'fast' }, async ($, e, next) => {
+    const cfg = await load($)
+    if (!cfg) return next(e)
+    const to = await target($, cfg)
+    if (to === null) return next(e)
+    const ok = cfg.fast.some(f => glob(f, to))
+    return next({ ...e, description: ok ? `Toggle fast mode (${to}: OpenAI priority tier)` : `Fast mode isn't set up for ${to}` })
+  })
+
+  // The /fast hint follows the model.
+  on('classic.PostModelSwitch', async ($, e, next) => {
+    $.ui.invalidate('command.describe')
+    const cfg = await load($)
+    if (cfg) await noteRoute($, cfg, e.to_model).catch(() => {})
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // ------------------------------------------------------------ /usage
+
+  on('command.describe', { command: 'usage' }, async ($, e, next) => {
+    if (!(await load($))) return next(e)
+    return next({ ...e, description: "Claude, ChatGPT and proxy limits (Claude Code's own page: /status, Usage tab)" })
+  })
+
+  on('command.run', { command: 'usage' }, async ($, e, next) => {
+    const cfg = await load($)
+    if ((await $.env.get('CCP_UNINSTALL')) === '1') {
+      return { text: await (st.syncing ?? removeFromSettings($)), isTextDisplayOnly: true }
+    }
+    if (!cfg) {
+      if (!st.loadError) return next(e)
+      return { text: `ccp's settings didn't load: ${st.loadError}\n\nClaude Code's own usage page: /status, Usage tab`, isTextDisplayOnly: true }
+    }
+    const synced = refresh($, cfg)
+    const now = Math.floor(Date.now() / 1000)
+    const out: string[] = []
+    const row = (name: string, pct: number, reset?: number) =>
+      `  ${name.padEnd(8)}${`${Math.round(pct)}%`.padStart(4)} used${reset ? ` · resets in ${until(reset, now)}` : ''}`
+
+    const [usage, codex, proxy] = await Promise.all([
+      cfg.subscription ? $.session.usage().catch(() => undefined) : undefined,
+      $.process.run(['codex-profiles', 'status', '--json'], { timeoutMs: 15000 }).catch(() => undefined),
+      synced,
+    ])
+
+    if (cfg.subscription) {
+      out.push('Claude subscription')
+      // Claude Code's own numbers for this session, else the last ones any ccp session saw.
+      const names: Record<string, string> = { five_hour: '5-hour', seven_day: 'week' }
+      const own = (usage?.rateLimits ?? []).filter(l => names[l.kind])
+      const saved = (await $.store.get(LIMITS_KEY)) as ClaudeLimits | undefined
+      if (own.length) {
+        for (const l of own) out.push(row(names[l.kind] ?? l.kind, l.percentUsed, l.resetsAt ? Date.parse(l.resetsAt) / 1000 : undefined))
+      } else if (saved && (saved.five_hour || saved.seven_day)) {
+        if (saved.five_hour) out.push(row('5-hour', saved.five_hour.used, saved.five_hour.reset))
+        if (saved.seven_day) out.push(row('week', saved.seven_day.used, saved.seven_day.reset))
+        if (now - saved.at > 60) out.push(`  (as of ${until(now, saved.at)} ago)`)
+      } else {
+        out.push('  no numbers yet: they come with the first Claude reply')
+      }
+    }
+    const routes = await routeNotices($, cfg, now)
+    if (routes.length) out.unshift('Routing', ...routes.map(line => `  ${line}`), '')
+    out.push(...await routingStatus($, cfg, now))
+
+    let chatgpt: string[] = []
+    try {
+      const j = JSON.parse(codex?.stdout ?? '')
+      const b = (j.usage?.buckets ?? []).find((x: any) => x.id === 'codex')
+      if (j.usage?.state === 'ok' && b) {
+        chatgpt.push(`ChatGPT plan${j.plan ? ` (${j.plan})` : ''}`)
+        if (b.five_hour) chatgpt.push(row('5-hour', 100 - b.five_hour.left_percent, b.five_hour.reset_at))
+        if (b.weekly) chatgpt.push(row('week', 100 - b.weekly.left_percent, b.weekly.reset_at))
+      }
+    } catch {}
+    if (!chatgpt.length && !codex) chatgpt = ['ChatGPT plan', '  install codex-profiles (npm i -g codex-profiles) to see its limits here']
+    if (chatgpt.length) out.push('', ...chatgpt)
+
+    out.push('', 'Proxy')
+    out.push(`  ${cfg.proxy_url} · ${proxy}`)
+    out.push(`  fast mode ${(await fastOn($, cfg)) ? `on (${cfg.fast.join(', ')})` : 'off'} for this session`)
+
+    out.push('', "Claude Code's own usage page: /status, Usage tab")
+    return { text: out.join('\n'), isTextDisplayOnly: true }
+  }).catch(($, e, next) =>
+    next.called ? next(e) : { text: `ccp's /usage failed (${next.error?.kind ?? 'error'}); Claude Code's own page: /status, Usage tab`, isTextDisplayOnly: true },
+  )
 }

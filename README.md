@@ -1,120 +1,119 @@
 # cc-with-proxy
 
-`ccp` is Claude Code with every model you have in `/model`: your Claude subscription, plus anything a
-model proxy such as [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) serves (a ChatGPT
-plan, Azure, an Anthropic API key, OpenAI-compatible gateways, local models). Switch between them in
-the middle of a conversation.
+`ccp` is a Claude Code plugin. Run `claude` as usual and use `/model` to switch between your Claude subscription and models served by your proxy, even in the middle of a conversation. Your choice stays saved unless you switch for the session only.
 
-```
-Claude Code ──> ccp-router (localhost) ──┬─ claude-* ids ──> api.anthropic.com   (your own login, unchanged)
-                                         └─ <source>/<id> ─> your model proxy    (proxy key only)
-```
-
-- **Subscription Claude passes through untouched.** Requests for plain Claude ids go to Anthropic
-  with the same path, headers and body bytes Claude Code sent; only `Host` and hop-by-hop headers
-  differ. That is the LLM-gateway flow Anthropic documents for Claude Code. The router stores nothing.
-- **Everything else goes to your proxy.** For prefixed ids like `gpt/gpt-6` the router removes your
-  Claude token, Anthropic's safety-review request (`safeguards` and its beta) and `metadata`, and
-  adds the proxy's client key.
-- **The picker is built from the proxy.** `ccp` asks the proxy for its model list on every start and
-  writes Claude Code's `modelPicker` setting, grouped and labelled by source. Anthropic's own rows
-  stay first. Add or remove a model on the proxy and it shows up in `/model` next time.
-
-## What it handles
-
-| | |
-|---|---|
-| Subscription limit | `on_limit`: `deny` (default, nothing changes), `api-key` (same model as `api/claude-…` on the proxy), or any proxy model. Switches back at the reset time Anthropic sends. |
-| Long tool lists | Claude Code sends every MCP tool to models it doesn't know (often hundreds). OpenAI-style APIs take at most 128, so `max_tools` trims per prefix: Claude Code's own tools first, then tools already used, then the MCP servers in `keep_mcp`. |
-| Fast mode | Claude Code's `/fast` is Anthropic-only, so ccp's plugin (which `ccp` loads) adds `/fast-gpt`: it runs locally, not through the model, and switches Fast mode on or off for the current session. In that session, models listed in `fast` go out with `speed: "fast"`, which CLIProxyAPI turns into OpenAI's priority tier (Codex's Fast mode). For one scripted run, add `:fast` to the model id: `ccp -p … --model gpt/gpt-6:fast`. |
-| Deferred tools | Tools sent with `defer_loading` are dropped until the model finds them; `tool_reference` blocks become plain text, since only Anthropic expands them. |
-| Your default model | `/model` + Enter saves the pick for plain `claude` too. `ccp` puts the old default back on exit if a proxy model was saved. Press `s` in the picker to switch for the session only. |
-| Terminals and resuming | `ccp` hands its process over to `claude`, so tmux and similar tools see `claude` running. Sessions get `CCP=1` in their environment, so a tool that resumes them later can use `ccp --resume`, not `claude --resume`. |
-| Auto mode | Claude turns get Anthropic's server-side check. Other models fall back to Claude Code's own check (a Sonnet call on your subscription) while Anthropic still offers it; after that, risky actions ask first. |
-| No Claude subscription | `subscription = false`: Anthropic's own models leave `/model` and Claude Code runs with no login. See below. |
-
-## Without a Claude subscription
-
-Set `subscription = false` in `router.toml` (the installer asks). Then:
-
-- `/model` shows only your proxy's models, and Claude Code starts without a Claude login.
-- `default_model` is the proxy model Claude Code uses wherever it would pick a Claude model itself:
-  the model a new session starts on, background tasks such as titles, and subagents.
-- `auto_mode_model` is the proxy model that runs auto mode's safety check, which decides whether an
-  action can run without asking you. Pick a capable model: a weak one lets through actions Claude's
-  check would block. Without one, auto mode denies each action it checks instead of running it; use
-  Manual or Accept edits mode.
-- Anthropic's server-side review is off (it needs a Claude login). Claude Code warns that its own
-  check, the one `auto_mode_model` runs, is going away:
-
-  > Auto mode's built-in safety check ends by February 16, 2027. After that,
-  > CLAUDE_CODE_AUTO_MODE_SERVER=0 won't work, and the server's check will judge each action that
-  > needs a check. To avoid that check for most actions, use Manual or Accept edits mode. If that
-  > check isn't available here, actions that need a check won't run.
-
-## Rules it keeps
-
-- Your Claude login only ever goes to Anthropic, unchanged, from your own unmodified Claude Code.
-  Don't put a Claude subscription login inside a proxy: storing or relaying claude.ai tokens is
-  what Anthropic's terms forbid.
-- No faked safety review: other models' output is never sent to Anthropic as if it were Claude's.
-- Anthropic doesn't support non-Claude models behind a gateway. If a Claude Code update breaks that
-  part, plain `claude` still works.
+You need Claude Code with mods (tested on 2.1.346) and a proxy that accepts Anthropic Messages requests at `/v1/messages` and lists models at `/v1/models`. Give every proxy model a prefixed ID such as `local/qwen3`. There's no separate launcher or local service to run.
 
 ## Install
 
-Linux (x86_64 or ARM). Needs Claude Code, `curl` and `python3`.
+In Claude Code:
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/Chaitanya-Keyal/cc-with-proxy/main/install.sh | bash
+```text
+/plugin marketplace add Chaitanya-Keyal/cc-with-proxy
+/plugin install ccp@cc-with-proxy
+/plugin configure ccp@cc-with-proxy
 ```
 
-It downloads the latest release (checksum-verified), installs `ccp` and `ccp-router` to
-`~/.local/bin`, asks for your proxy's URL and client key (the key is stored in
-`~/.config/ccp/proxy-key`, mode 600), sets up a systemd user service where there is one, and checks
-the proxy answers. Without systemd, `ccp` starts the router itself. Then:
+Enter the proxy URL and its client key in **Configure**, not in the chat. Use HTTPS except for a trusted local proxy. Claude Code saves the key as a sensitive plugin option. Never give the proxy your Claude login.
 
-```sh
-ccp            # any claude arguments work: ccp -p "hi" --model gpt/gpt-6
+Start a new `claude` session. `/usage` checks the proxy and refreshes `/model`. If you already maintain a custom `modelPicker` in user settings, back it up and remove that setting before letting ccp manage it. The plugin leaves a conflicting picker alone.
+
+From a local checkout, `./install.sh` adds this directory as a marketplace and installs the plugin in place. Keep the checkout where it is. To update a GitHub install, use Claude Code's plugin manager. For a pinned release, add `#vX.Y.Z` to the repository name when adding the marketplace.
+
+## Use it
+
+| Command | What happens |
+|---|---|
+| `/model` | Claude models stay first. Proxy models follow, grouped by source. Enter saves a default; `s` switches for the session. |
+| `/fast` | On Claude, the built-in command. On a proxy model, toggles priority service for models listed in `fast`. The hint follows the selected model. |
+| `/usage` | Claude five-hour and weekly usage, optional ChatGPT limits, proxy status and fast mode. Claude Code's own usage tab is under `/status`. |
+| `claude -p 'hi' --model local/qwen3` | Run a proxy model from the shell. Append `:fast` to a supported ID to request priority service once. |
+
+For ChatGPT usage, install and configure [codex-profiles](https://www.npmjs.com/package/codex-profiles) separately. The plugin runs `codex-profiles status --json` when you open `/usage`. It displays plan and limit information, not the account email. The plugin does not install packages.
+
+## Configure routing
+
+`~/.config/ccp/config.toml` is optional. See [the example](examples/config.toml) for the complete settings. Start a new session after editing it.
+
+```toml
+on_limit = "deny"
+fast = ["gpt/gpt-6"]
+max_tools = { "gpt/" = 128 }
+keep_mcp = ["docs"]
 ```
 
-Options: `--from-source` (build with cargo), `--version vX.Y.Z`, `--no-service`, `--uninstall`
-(keeps `~/.config/ccp`). From a clone, `./install.sh` builds that checkout.
+- **Claude:** unprefixed models go to Claude Code's normal destination. `on_limit = "deny"` leaves a subscription limit intact. Set it to a proxy ID to retry the affected request there immediately and use that model until reset. `"api-key"` uses the same model under `api_prefix` and can incur API charges. A fallback sends the conversation to the proxy.
+- **Proxy:** ccp removes Claude credentials, account metadata and Anthropic-specific safety-review fields, adds the proxy key and preserves the session ID for prompt caching. Deferred tools become available when referenced. Tool limits favor built-ins, previously used tools and then `keep_mcp` servers.
+- **Auto mode:** when the subscription is limited or absent, actions requiring a classifier are denied unless `auto_mode_model` names an active proxy checker. The chat fallback is not a checker. Set `auto_mode_model` only to a model you trust with tool decisions and conversation context. This setting selects Claude Code's local checker even outside a limit; a temporary limit does not change your login. Claude Code decides the verdict. Use Manual mode if checks are unavailable.
+- **Picker:** `picker.sources`, `picker.tiers`, `picker.hide` and `picker.extra` control ordering, labels, model behavior and visibility. Unprefixed proxy IDs are skipped. Claude Code can hide IDs containing `claude-fable` on plans without Fable; give them a different alias on the proxy.
 
-`~/.config/ccp/router.example.toml` explains every setting. With no picker settings, every prefixed
-model shows under its prefix and behaves like Sonnet in Claude Code (Claude ids behave as themselves).
+For [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI), set a prefix on each upstream and enable `routing.force-model-prefix`. `display_name` supplies the picker label. `speed: "fast"` requests OpenAI's priority tier, which can consume your plan faster.
 
-## The proxy side
+### Ordered rate-limit fallbacks
 
-Any proxy that speaks Anthropic's Messages API (`/v1/messages`, and `/v1/models` with
-`display_name`) works. With CLIProxyAPI:
+To try more than one model or go from a proxy back to Claude, add a `[fallbacks]` table after the top-level settings:
 
-- give every upstream a `prefix` and set `routing.force-model-prefix: true`, so ids are
-  `<source>/<model>` and never clash (for an OAuth login such as a ChatGPT plan, put `"prefix"` in
-  its saved login file);
-- set `upstream.claude.disable-cloaking-model-list: true` (plain ids in the model list) and
-  `disable-claude-cloak-mode: true` (API-key Claude goes out as normal API calls);
-- `display-name` on each model becomes the picker label;
-- per-model `thinking.levels` clamps effort for upstreams that reject some levels;
-- `oauth.excluded-models` hides a login's older models.
-
-## Gotchas
-
-- **Claude Code hides Fable rows on plans without Fable**, matching any id containing
-  `claude-fable`, whatever `behavesAs` says. Give API-key Fable another alias on the proxy (for
-  example `api/fable-5-2`); `ccp-router picker` warns when it sees one.
-- **Ids without a prefix are left out of the picker**: the router would send them to Anthropic.
-- **Other clients of the same proxy** (OpenCode's openai-compatible provider, agents with a fixed
-  model list) don't read `/v1/models` themselves. Sync their lists from the proxy when it changes.
-
-## Tests
-
-```sh
-cargo test                                     # routing, body rewrites, tool trimming, picker
-python3 tests/e2e.py target/release/ccp-router # against fake upstreams: byte-identical passthrough,
-                                               # no Claude token on the proxy route, on_limit
+```toml
+[fallbacks]
+"claude-*" = ["gpt/gpt-6", "local/qwen3"]
+"gpt/*" = ["claude-opus-5-5", "local/qwen3"]
+"local/*" = ["gpt/gpt-6", "claude-sonnet-5-5"]
 ```
 
-## Licence
+Only the starting model's rule runs. An exact ID wins over the longest matching prefix. A matching rule replaces `on_limit`; an empty list disables fallback for that pattern. Without a subscription, Claude destinations are skipped. Auto-mode checks never use these lists.
 
-MIT
+A subscription rejection or a proxy HTTP 429 advances to the next destination. Each prefix counts as one quota pool, so two models under the same prefix are not independent backups. The plugin remembers reset times across sessions, using `Retry-After` or a reset timestamp for proxies (one minute if absent). A pinned notice below the prompt names the selected model and the fallback. `/usage` shows chat and auto-mode routes separately, followed by cooldowns and reset times. Each request starts at the first available provider, so the original model returns automatically after reset without changing your saved pick.
+
+Every destination can receive the full conversation and can incur charges. Choose trusted providers. Other errors and failed streams do not trigger a switch.
+
+### Auto-mode checker backups
+
+Set `auto_mode_fallbacks` alongside `auto_mode_model`, before any TOML tables:
+
+```toml
+auto_mode_model = "gpt/checker"
+auto_mode_fallbacks = ["claude-sonnet-5-5", "local/checker"]
+```
+
+For Claude Code's local safety checks, the plugin skips providers in cooldown and tries the next checker on a rate-limit response. A Claude throttle that doesn't exhaust the subscription pauses only the checker, not chat. Claude is skipped without a subscription. This list never applies to chat, and an invalid verdict does not trigger another attempt. Claude Code still decides whether to allow the action. Every listed checker may receive tool inputs and conversation context.
+
+## Without a Claude subscription
+
+Configure the plugin and create `~/.config/ccp/config.toml` with your own proxy model ID:
+
+```toml
+subscription = false
+default_model = "local/qwen3"
+# auto_mode_model = "local/checker"
+```
+
+If the first launch asks for a login, run `ANTHROPIC_AUTH_TOKEN=ccp-no-subscription claude -p /usage` once after configuring the plugin. This is a placeholder, not a credential. Restart `claude` to apply the plugin's startup settings. Only proxy rows appear; requests for built-in models, including background tasks, use `default_model`. If the routing config is invalid or proxy credentials are missing, model requests in no-subscription mode fail locally.
+
+Claude Code has announced the end of its built-in local safety checker by February 16, 2027. Actions that need a check may then require a person or be refused.
+
+## Data and removal
+
+Read [what the plugin sends and stores](plugin/README.md) before choosing a proxy. Organization-managed Claude Code installations, including Team and Enterprise, can prevent mods from seeing model requests. This is an independent plugin, not an Anthropic integration.
+
+To remove the plugin, close other sessions first. From a checkout use `./install.sh --uninstall`, or run these commands in order while the plugin is still enabled:
+
+```sh
+CCP_UNINSTALL=1 claude -p /usage
+claude plugin uninstall ccp@cc-with-proxy
+claude plugin marketplace remove cc-with-proxy
+```
+
+Confirm the first command reports cleanup before continuing. It removes the generated picker if unchanged, a saved model from that picker and unchanged environment entries the plugin managed. The optional TOML file and local cache remain. If you previously used a different installation, copy only the options shown in the example. This installer does not remove other programs, stop services or import key files.
+
+## Development
+
+```sh
+node --test tests/
+claude plugin validate plugin
+claude plugin validate .
+python3 tests/e2e.py
+```
+
+The integration tests install the local marketplace into temporary profiles and exercise the real CLI against fake upstreams. Python and Node are test tools, not plugin runtime dependencies.
+
+[MIT license](LICENSE)

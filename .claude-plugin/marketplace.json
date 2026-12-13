@@ -1,0 +1,15 @@
+{
+  "name": "cc-with-proxy",
+  "description": "ccp: Claude Code with every model your model proxy serves",
+  "owner": {
+    "name": "Chaitanya-Keyal",
+    "url": "https://github.com/Chaitanya-Keyal"
+  },
+  "plugins": [
+    {
+      "name": "ccp",
+      "source": "./plugin",
+      "description": "Every model your model proxy serves in Claude Code's /model, next to your Claude subscription"
+    }
+  ]
+}

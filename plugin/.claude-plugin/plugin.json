@@ -1,1 +1,25 @@
-{ "name": "ccp", "version": "0.3.0", "description": "ccp's /fast-gpt command: Fast mode (OpenAI priority tier) per session, run locally" }
+{
+  "name": "ccp",
+  "version": "0.4.0",
+  "description": "Every model your model proxy serves in Claude Code's /model, next to your Claude subscription: routing, on_limit, tool limits, /fast on proxy models, and /usage with Claude, ChatGPT and proxy limits",
+  "author": {
+    "name": "Chaitanya-Keyal",
+    "url": "https://github.com/Chaitanya-Keyal"
+  },
+  "homepage": "https://github.com/Chaitanya-Keyal/cc-with-proxy",
+  "repository": "https://github.com/Chaitanya-Keyal/cc-with-proxy",
+  "license": "MIT",
+  "userConfig": {
+    "proxy_url": {
+      "type": "string",
+      "title": "Model proxy URL",
+      "description": "Where your model proxy (for example CLIProxyAPI) answers, such as http://127.0.0.1:8317. Set this and the proxy client key to enable routing for prefixed models."
+    },
+    "proxy_key": {
+      "type": "string",
+      "title": "Proxy client key",
+      "description": "This machine's client key for the proxy. Claude Code keeps it in its credential store and the plugin sends it only to the proxy.",
+      "sensitive": true
+    }
+  }
+}
