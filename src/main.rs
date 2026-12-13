@@ -9,9 +9,14 @@
 //! * When Anthropic says the subscription limit is reached, `on_limit` decides what happens until
 //!   the reset: `deny` (default, nothing changes), `api-key` (use `<api_prefix><model>` on the
 //!   proxy) or a proxy model id.
+//! * Fast mode: in a session switched on with `ccp-router fast <session>` (the `/fast-gpt`
+//!   command), models listed in `fast` go out with `speed: "fast"`, which CLIProxyAPI sends to
+//!   OpenAI as the priority tier (Codex's Fast mode). A proxy id ending in `:fast` does the same
+//!   for one request, e.g. `ccp -p … --model gpt/gpt-6:fast`.
 //!
 //! Subcommands: `serve` (default), `picker <out.json>` (write Claude Code `modelPicker` settings
-//! from the proxy's model list), `status`.
+//! from the proxy's model list), `fast <session-id>` (switch Fast mode for a session), `addr`,
+//! `check`.
 
 use std::{
     collections::HashMap,
@@ -62,6 +67,8 @@ struct Config {
     max_tools: HashMap<String, usize>,
     /// MCP servers whose tools to keep first when trimming to max_tools.
     keep_mcp: Vec<String>,
+    /// Proxy ids (exact, or ending in `*`) that Fast mode applies to.
+    fast: Vec<String>,
     picker: Picker,
 }
 
@@ -119,6 +126,7 @@ impl Default for Config {
             classes: HashMap::new(),
             max_tools: HashMap::new(),
             keep_mcp: vec![],
+            fast: vec![],
             picker: Picker::default(),
         }
     }
@@ -185,6 +193,8 @@ struct State {
     client: HttpClient,
     /// Unix seconds until which the subscription is paused (limit reached).
     paused_until: Mutex<Option<u64>>,
+    /// Claude Code sessions with Fast mode on (forgotten when the router restarts).
+    fast_sessions: Mutex<std::collections::HashSet<String>>,
 }
 
 fn now() -> u64 {
@@ -266,13 +276,25 @@ fn filter_beta(v: &str) -> String {
         .join(",")
 }
 
+const FAST: &str = ":fast";
+
 /// Body for the proxy route: new model, no safety-review request, no account metadata, and
 /// deferred tools resolved the way Anthropic's server would (see `resolve_deferred_tools`).
-fn proxy_body(bytes: &Bytes, model: &str, cfg: &Config) -> Bytes {
+/// `speed: "fast"` (a faster, dearer tier) goes out only for a `:fast` id, or for a model listed in
+/// `fast` when the session has Fast mode on; never because Claude Code sent it.
+fn proxy_body(bytes: &Bytes, model: &str, cfg: &Config, fast_session: bool) -> Bytes {
     match serde_json::from_slice::<Value>(bytes) {
         Ok(Value::Object(mut o)) => {
             o.remove("safeguards");
             o.remove("metadata");
+            o.remove("speed");
+            let (model, suffix) = match model.strip_suffix(FAST) {
+                Some(base) => (base, true),
+                None => (model, false),
+            };
+            if suffix || (fast_session && cfg.fast.iter().any(|f| glob(f, model))) {
+                o.insert("speed".into(), Value::String("fast".into()));
+            }
             o.insert("model".into(), Value::String(model.to_string()));
             let used = resolve_deferred_tools(&mut o);
             let max = cfg.max_tools.iter().filter(|(p, _)| model.starts_with(p.as_str())).map(|(_, n)| *n).min();
@@ -423,7 +445,7 @@ async fn handle(req: Request<Incoming>, st: Arc<State>) -> Result<Response<Body>
     let path = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
 
     if let Some(cmd) = path.strip_prefix("/_ccp/") {
-        return Ok(internal(cmd, &st).await);
+        return Ok(internal(cmd, &parts.method, &st).await);
     }
 
     let bytes = body.collect().await?.to_bytes();
@@ -436,6 +458,15 @@ async fn handle(req: Request<Incoming>, st: Arc<State>) -> Result<Response<Body>
     };
     let class = parts.headers.get("x-claude-code-request-class").and_then(|v| v.to_str().ok()).map(String::from);
     let route = decide(&st.cfg, model.as_deref(), class.as_deref(), st.paused().is_some());
+    let fast_session = parts
+        .headers
+        .get("x-claude-code-session-id")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| st.fast_sessions.lock().unwrap().contains(s));
+    let fast = match &route {
+        Route::Proxy(m) => m.ends_with(FAST) || (fast_session && st.cfg.fast.iter().any(|f| glob(f, m))),
+        Route::Anthropic => false,
+    };
 
     let resp = match &route {
         Route::Anthropic => match upstream_uri(&st.cfg.anthropic_url, &path) {
@@ -459,7 +490,7 @@ async fn handle(req: Request<Incoming>, st: Arc<State>) -> Result<Response<Body>
                         }
                 }
                 headers.insert(HeaderName::from_static("x-api-key"), st.proxy_key.clone());
-                let body = if bytes.is_empty() { bytes } else { proxy_body(&bytes, target, &st.cfg) };
+                let body = if bytes.is_empty() { bytes } else { proxy_body(&bytes, target, &st.cfg, fast_session) };
                 send(&st, parts.method.clone(), uri, headers, body).await
             }
             Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
@@ -468,6 +499,7 @@ async fn handle(req: Request<Incoming>, st: Arc<State>) -> Result<Response<Body>
 
     let where_ = match &route {
         Route::Anthropic => "anthropic".to_string(),
+        Route::Proxy(m) if fast => format!("proxy {m} (fast)"),
         Route::Proxy(m) => format!("proxy {m}"),
     };
     eprintln!(
@@ -483,7 +515,23 @@ async fn handle(req: Request<Incoming>, st: Arc<State>) -> Result<Response<Body>
     Ok(resp)
 }
 
-async fn internal(cmd: &str, st: &State) -> Response<Body> {
+async fn internal(cmd: &str, method: &Method, st: &State) -> Response<Body> {
+    if let Some(session) = cmd.strip_prefix("fast/") {
+        // Fast mode for one Claude Code session: POST toggles, GET reads (for status lines).
+        if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return error_response(StatusCode::BAD_REQUEST, "bad session id");
+        }
+        let mut set = st.fast_sessions.lock().unwrap();
+        let on = match *method {
+            Method::POST if set.remove(session) => false,
+            Method::POST => set.insert(session.to_string()),
+            _ => set.contains(session),
+        };
+        let body = json!({"fast": on, "models": st.cfg.fast});
+        let mut r = Response::new(full(Bytes::from(body.to_string())));
+        r.headers_mut().insert("content-type", HeaderValue::from_static("application/json"));
+        return r;
+    }
     match cmd {
         "status" => {
             let body = json!({"paused_until": st.paused(), "on_limit": st.cfg.on_limit, "proxy_url": st.cfg.proxy_url});
@@ -595,7 +643,28 @@ async fn main() {
             println!("config ok: {}", config_path().display());
         }
         Some("addr") => println!("{}", cfg.listen),
-        Some(other) => die(&format!("unknown command {other}; use serve, picker <out.json>, addr or check")),
+        Some("fast") => {
+            let session = args.get(1).filter(|s| !s.is_empty()).unwrap_or_else(|| die("usage: ccp-router fast <session-id>"));
+            let c = client();
+            let uri = upstream_uri(&format!("http://{}", cfg.listen), &format!("/_ccp/fast/{session}")).unwrap_or_else(|e| die(&e));
+            let mut req = Request::new(Full::new(Bytes::new()));
+            *req.method_mut() = Method::POST;
+            *req.uri_mut() = uri;
+            let resp = c.request(req).await.unwrap_or_else(|_| die("the router isn't running (start a ccp session first)"));
+            let ok = resp.status().is_success();
+            let body = resp.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+            if !ok {
+                die(&String::from_utf8_lossy(&body));
+            }
+            let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let models: Vec<&str> = v["models"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            match (v["fast"].as_bool(), models.is_empty()) {
+                (Some(_), true) => println!("Fast mode: no models listed under `fast` in {}", config_path().display()),
+                (Some(true), false) => println!("Fast mode on for this session: {} (faster, uses more of your plan)", models.join(", ")),
+                _ => println!("Fast mode off for this session"),
+            }
+        }
+        Some(other) => die(&format!("unknown command {other}; use serve, picker <out.json>, fast <session-id>, addr or check")),
     }
 }
 
@@ -613,7 +682,13 @@ async fn serve(cfg: Config) {
     }
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| die(&format!("bind {addr}: {e}")));
     eprintln!("ccp-router listening on {addr}; proxy {}; on_limit {}", cfg.proxy_url, cfg.on_limit);
-    let st = Arc::new(State { cfg, proxy_key, client: client(), paused_until: Mutex::new(None) });
+    let st = Arc::new(State {
+        cfg,
+        proxy_key,
+        client: client(),
+        paused_until: Mutex::new(None),
+        fast_sessions: Mutex::new(Default::default()),
+    });
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(x) => x,
@@ -680,10 +755,27 @@ mod tests {
     #[test]
     fn body_rewrite() {
         let b = Bytes::from(r#"{"model":"claude-x","safeguards":{"a":1},"metadata":{"user_id":"u"},"messages":[]}"#);
-        let out: Value = serde_json::from_slice(&proxy_body(&b, "local/qwen3", &Config::default())).unwrap();
+        let out: Value = serde_json::from_slice(&proxy_body(&b, "local/qwen3", &Config::default(), false)).unwrap();
         assert_eq!(out["model"], "local/qwen3");
         assert!(out.get("safeguards").is_none() && out.get("metadata").is_none());
         assert!(out.get("messages").is_some());
+    }
+
+    #[test]
+    fn fast_mode() {
+        let speed = |model: &str, cfg: &Config, session: bool| -> (Value, Value) {
+            let b = Bytes::from(r#"{"model":"claude-x","speed":"fast","messages":[]}"#);
+            let out: Value = serde_json::from_slice(&proxy_body(&b, model, cfg, session)).unwrap();
+            (out["model"].clone(), out.get("speed").cloned().unwrap_or(Value::Null))
+        };
+        let c = Config { fast: vec!["gpt/gpt-6".into()], ..Config::default() };
+        // a :fast id, session or not
+        assert_eq!(speed("gpt/gpt-5:fast", &c, false), (json!("gpt/gpt-5"), json!("fast")));
+        // session on: only listed models
+        assert_eq!(speed("gpt/gpt-6", &c, true), (json!("gpt/gpt-6"), json!("fast")));
+        assert_eq!(speed("gpt/gpt-5", &c, true), (json!("gpt/gpt-5"), Value::Null));
+        // session off: never, even though Claude Code sent speed
+        assert_eq!(speed("gpt/gpt-6", &c, false), (json!("gpt/gpt-6"), Value::Null));
     }
 
     #[test]
@@ -691,7 +783,7 @@ mod tests {
         let b = Bytes::from(r#"{"model":"x","tools":[{"name":"Bash"},{"name":"mcp__a__b","defer_loading":true},{"name":"mcp__a__c","defer_loading":true},{"name":"mcp__a__d","defer_loading":true}],
           "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"1","name":"mcp__a__d","input":{}}]},
                       {"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":[{"type":"tool_reference","tool_name":"mcp__a__b"}]}]}]}"#);
-        let out: Value = serde_json::from_slice(&proxy_body(&b, "local/x", &Config::default())).unwrap();
+        let out: Value = serde_json::from_slice(&proxy_body(&b, "local/x", &Config::default(), false)).unwrap();
         let names: Vec<&str> = out["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["Bash", "mcp__a__b", "mcp__a__d"]);
         assert!(out["tools"][1].get("defer_loading").is_none());
@@ -707,15 +799,17 @@ mod tests {
         tools.push(json!({"name": "mcp__fav__x"}));
         tools.push(json!({"name": "mcp__used__y"}));
         let body = json!({"model": "m", "tools": tools, "messages": [{"role": "assistant", "content": [{"type": "tool_use", "id": "1", "name": "mcp__used__y", "input": {}}]}]});
-        let mut cfg = Config::default();
-        cfg.keep_mcp = vec!["fav".into()];
-        cfg.max_tools.insert("gpt/".into(), 128);
-        let out: Value = serde_json::from_slice(&proxy_body(&Bytes::from(body.to_string()), "gpt/gpt-6", &cfg)).unwrap();
+        let cfg = Config {
+            keep_mcp: vec!["fav".into()],
+            max_tools: HashMap::from([("gpt/".to_string(), 128)]),
+            ..Config::default()
+        };
+        let out: Value = serde_json::from_slice(&proxy_body(&Bytes::from(body.to_string()), "gpt/gpt-6", &cfg, false)).unwrap();
         let names: Vec<&str> = out["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names.len(), 128);
         assert!(names.contains(&"Bash") && names.contains(&"mcp__fav__x") && names.contains(&"mcp__used__y"));
         // no limit for other prefixes
-        let out: Value = serde_json::from_slice(&proxy_body(&Bytes::from(body.to_string()), "local/qwen", &cfg)).unwrap();
+        let out: Value = serde_json::from_slice(&proxy_body(&Bytes::from(body.to_string()), "local/qwen", &cfg, false)).unwrap();
         assert_eq!(out["tools"].as_array().unwrap().len(), 204);
     }
 

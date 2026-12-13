@@ -18,6 +18,7 @@ set -euo pipefail
 REPO="Chaitanya-Keyal/cc-with-proxy"
 BIN_DIR="${CCP_BIN_DIR:-$HOME/.local/bin}"
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ccp"
+CMD_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/commands"   # Claude Code commands (/fast-gpt)
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 FROM_SOURCE=0 VERSION="" SERVICE=1 UNINSTALL=0
 
@@ -52,6 +53,8 @@ if [ "$UNINSTALL" = 1 ]; then
     if has_systemd; then systemctl --user daemon-reload || true; fi
   fi
   rm -f -- "$BIN_DIR/ccp" "$BIN_DIR/ccp-router"
+  # The /fast-gpt command, only if it is still ccp's.
+  if [ -f "$CMD_DIR/fast-gpt.md" ] && grep -qF "ccp-router fast" "$CMD_DIR/fast-gpt.md"; then rm -f -- "$CMD_DIR/fast-gpt.md"; fi
   say "Removed ccp. Your settings are still in $CONF_DIR (delete it yourself if you want)."
   exit 0
 fi
@@ -106,6 +109,15 @@ mkdir -p "$BIN_DIR"
 install -m 755 "$ROUTER" "$BIN_DIR/ccp-router"
 install -m 755 "$SRC/ccp" "$BIN_DIR/ccp"
 say "Installed ccp and ccp-router in $BIN_DIR"
+# The /fast-gpt command (releases before it have none); leave a different command of the same name alone.
+if [ ! -f "$SRC/commands/fast-gpt.md" ]; then
+  :
+elif mkdir -p "$CMD_DIR" && { [ ! -e "$CMD_DIR/fast-gpt.md" ] || grep -qF "ccp-router fast" "$CMD_DIR/fast-gpt.md"; }; then
+  install -m 644 "$SRC/commands/fast-gpt.md" "$CMD_DIR/fast-gpt.md"
+  say "Added the /fast-gpt command to $CMD_DIR"
+else
+  warn "$CMD_DIR/fast-gpt.md exists and isn't ccp's; left it alone"
+fi
 
 # 3. Settings, the first time only.
 mkdir -p "$CONF_DIR"

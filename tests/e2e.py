@@ -7,6 +7,7 @@ Proves:
   2. prefixed requests reach the "proxy" with the proxy key only: no Authorization, no
      Claude x-api-key, no safeguards/metadata, no oauth-/dangerous-tool-use betas.
   3. on_limit: deny leaves routing alone after a 429 limit; api-key moves claude-* to api/claude-*.
+  4. Fast mode: speed is only sent once the session switched it on; GET reads without switching.
 Run: python3 tests/e2e.py target/release/ccp-router
 """
 import base64, glob, http.client, json, os, shutil, socket, subprocess, sys, tempfile, time
@@ -39,7 +40,7 @@ def run(on_limit, limit_upstream):
     with open(f"{tmp}/key", "w") as f: f.write("proxy-client-key\n")
     with open(f"{tmp}/router.toml", "w") as f:
         f.write(f'listen = "127.0.0.1:{r}"\nanthropic_url = "http://127.0.0.1:{a}"\nproxy_url = "http://127.0.0.1:{p}"\n'
-                f'proxy_key_file = "{tmp}/key"\non_limit = "{on_limit}"\n')
+                f'proxy_key_file = "{tmp}/key"\non_limit = "{on_limit}"\nfast = ["local/*"]\n')
     env = dict(os.environ, CCP_CONFIG=f"{tmp}/router.toml")
     procs.append(subprocess.Popen([ROUTER, "serve"], env=env, stderr=open(f"{tmp}/router.log", "w")))
     for port in (a, p, r): wait(port)
@@ -95,6 +96,15 @@ try:
     check("proxy never sees the Claude token", "authorization" not in ph and b"FAKE-SUBSCRIPTION" not in base64.b64decode(pr["body_b64"]))
     check("proxy betas filtered", ph.get("anthropic-beta") == "context-1m-2025-08-07")
     check("proxy body: model kept, safeguards and metadata removed", pb["model"] == "local/qwen3" and "safeguards" not in pb and "metadata" not in pb)
+    check("fast: no speed while the session hasn't switched it on", "speed" not in pb)
+    c = http.client.HTTPConnection("127.0.0.1", r, timeout=10); c.request("POST", "/_ccp/fast/sess-123"); on = json.loads(c.getresponse().read()); c.close()
+    c = http.client.HTTPConnection("127.0.0.1", r, timeout=10); c.request("GET", "/_ccp/fast/sess-123"); still = json.loads(c.getresponse().read()); c.close()
+    check("fast: POST switches on, GET reads without switching", on["fast"] is True and still["fast"] is True)
+    post(r, prefixed, HEADERS)
+    pb2 = json.loads(base64.b64decode(records(f"{tmp}/proxy")[-1]["body_b64"]))
+    check("fast: listed model goes out with speed fast", pb2.get("speed") == "fast" and pb2["model"] == "local/qwen3")
+    post(r, CLAUDE_BODY, HEADERS)
+    check("fast: anthropic body still byte-identical", base64.b64decode(records(f"{tmp}/anthropic")[-1]["body_b64"]) == CLAUDE_BODY)
 finally:
     stop(procs)
 

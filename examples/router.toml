@@ -22,6 +22,11 @@ api_prefix = "api/"
 max_tools = { "gpt/" = 128 }
 keep_mcp = []
 
+# Models that /fast-gpt speeds up. In a session where it's on, the router sends these with
+# speed = "fast", which CLIProxyAPI passes to OpenAI as the priority tier (Codex's Fast mode:
+# quicker, and it uses a ChatGPT plan faster). Only models your plan offers Fast for.
+fast = ["gpt/gpt-6"]
+
 # The /model picker. Every prefixed model the proxy lists shows up, labelled "<label> · <name>".
 [picker]
 # What a row behaves like in Claude Code (context window, effort levels) when no tier below

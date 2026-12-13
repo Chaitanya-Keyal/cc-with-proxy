@@ -26,6 +26,7 @@ Claude Code ──> ccp-router (localhost) ──┬─ claude-* ids ──> api
 |---|---|
 | Subscription limit | `on_limit`: `deny` (default, nothing changes), `api-key` (same model as `api/claude-…` on the proxy), or any proxy model. Switches back at the reset time Anthropic sends. |
 | Long tool lists | Claude Code sends every MCP tool to models it doesn't know (often hundreds). OpenAI-style APIs take at most 128, so `max_tools` trims per prefix: Claude Code's own tools first, then tools already used, then the MCP servers in `keep_mcp`. |
+| Fast mode | Claude Code's `/fast` is Anthropic-only, so ccp adds `/fast-gpt`: it switches Fast mode on or off for the current session. In that session, models listed in `fast` go out with `speed: "fast"`, which CLIProxyAPI turns into OpenAI's priority tier (Codex's Fast mode). For one scripted run, add `:fast` to the model id: `ccp -p … --model gpt/gpt-6:fast`. |
 | Deferred tools | Tools sent with `defer_loading` are dropped until the model finds them; `tool_reference` blocks become plain text, since only Anthropic expands them. |
 | Your default model | `/model` + Enter saves the pick for plain `claude` too. `ccp` puts the old default back on exit if a proxy model was saved. Press `s` in the picker to switch for the session only. |
 | Terminals and resuming | `ccp` hands its process over to `claude`, so tmux and similar tools see `claude` running. Sessions get `CCP=1` in their environment, so a tool that resumes them later can use `ccp --resume`, not `claude --resume`. |

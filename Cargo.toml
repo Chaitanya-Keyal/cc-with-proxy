@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Local gateway for Claude Code: Claude models go to Anthropic untouched with your own login, every other model goes to a model proxy"
 license = "MIT"
-repository = "https://github.com/Chaitanya-Keyal/ccp"
+repository = "https://github.com/Chaitanya-Keyal/cc-with-proxy"
 readme = "README.md"
 
 [dependencies]

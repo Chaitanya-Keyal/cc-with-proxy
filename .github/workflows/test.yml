@@ -23,7 +23,8 @@ jobs:
       - name: Installer, from this checkout
         run: |
           d=$(mktemp -d)
-          CCP_BIN_DIR=$d/bin XDG_CONFIG_HOME=$d/cfg ./install.sh --no-service </dev/null
+          CCP_BIN_DIR=$d/bin XDG_CONFIG_HOME=$d/cfg CLAUDE_CONFIG_DIR=$d/claude ./install.sh --no-service </dev/null
           test -x $d/bin/ccp && test -x $d/bin/ccp-router && test -f $d/cfg/ccp/router.toml
-          CCP_BIN_DIR=$d/bin XDG_CONFIG_HOME=$d/cfg ./install.sh --uninstall
-          test ! -e $d/bin/ccp
+          test -f $d/claude/commands/fast-gpt.md
+          CCP_BIN_DIR=$d/bin XDG_CONFIG_HOME=$d/cfg CLAUDE_CONFIG_DIR=$d/claude ./install.sh --uninstall
+          test ! -e $d/bin/ccp && test ! -e $d/claude/commands/fast-gpt.md
