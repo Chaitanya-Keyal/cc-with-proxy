@@ -1,6 +1,6 @@
 [package]
 name = "ccp-router"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Local gateway for Claude Code: Claude models go to Anthropic untouched with your own login, every other model goes to a model proxy"
 license = "MIT"
