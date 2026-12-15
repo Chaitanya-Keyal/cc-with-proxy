@@ -106,7 +106,7 @@ default_model = "local/qwen3"
 # auto_mode_model = "local/checker"
 ```
 
-If the first launch asks for a login, run `ANTHROPIC_AUTH_TOKEN=ccp-no-subscription claude -p /usage` once after configuring the plugin. This is a placeholder, not a credential. Restart `claude` to apply the plugin's startup settings. Only proxy rows appear; requests for built-in models, including background tasks, use `default_model`. If the routing config is invalid or proxy credentials are missing, model requests in no-subscription mode fail locally.
+If the first launch asks for a login, run `ANTHROPIC_AUTH_TOKEN=ccp-no-subscription claude -p /usage` once after configuring the plugin. This is a placeholder, not a credential. Restart `claude` to apply the plugin's startup settings. Only proxy rows appear; requests for built-in models, including background tasks, use `default_model`. A session that starts, resumes or is switched onto a Claude model is moved to a proxy model with Claude Code's own `/model`: your saved proxy model, else `default_model`. The header and status line then name where requests go, and `/model` saves that model as your default. A plain `claude -p` run is left as is, so its output stays the reply. If the routing config is invalid or proxy credentials are missing, model requests in no-subscription mode fail locally.
 
 Claude Code has announced the end of its built-in local safety checker by February 16, 2027. Actions that need a check may then require a person or be refused.
 

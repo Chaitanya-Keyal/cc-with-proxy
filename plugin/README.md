@@ -16,7 +16,7 @@ Use `/model` to switch between Claude and models served by a proxy you choose. C
 
 ## Local changes
 
-The plugin reads optional settings from `~/.config/ccp/config.toml`. It updates `modelPicker` in Claude Code's user settings and tracks the generated list in plugin storage. It can set `CLAUDE_CODE_AUTO_MODE_MODEL` for a configured checker. No-subscription mode also sets a placeholder `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_DEFAULT_MODEL` and `CLAUDE_CODE_AUTO_MODE_SERVER=0`. A temporary subscription limit does not enable no-subscription login settings.
+The plugin reads optional settings from `~/.config/ccp/config.toml`. It updates `modelPicker` in Claude Code's user settings and tracks the generated list in plugin storage. It can set `CLAUDE_CODE_AUTO_MODE_MODEL` for a configured checker. No-subscription mode also sets a placeholder `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_DEFAULT_MODEL` and `CLAUDE_CODE_AUTO_MODE_SERVER=0`. In that mode it runs `/model` to move a session off a Claude model, which saves the proxy model it picks as Claude Code's default. A temporary subscription limit does not enable no-subscription login settings.
 
 Claude usage and reset information stay in plugin storage until replaced or removed. Under `~/.cache/ccp`, request logs contain up to 300 lines per session with model IDs, request paths, routing, timings and status, not request bodies. Startup prunes logs older than seven days and fast-mode markers older than thirty days. Claude Code also receives debug log entries.
 
