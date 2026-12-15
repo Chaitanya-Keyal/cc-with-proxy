@@ -300,6 +300,18 @@ export function speedLabel(model: string, outputTokens: number, startedMs: numbe
   return `${model} · ${tps} tok/s · ttft ${((first - startedMs) / 1000).toFixed(1)}s`
 }
 
+/** Whether two model ids name the same model, ignoring a context-size suffix such as [1m]. */
+export function sameModel(a: string, b: string): boolean {
+  const base = (id: string) => id.replace(/\[[^\]]*\]$/, '')
+  return !!a && !!b && base(a) === base(b)
+}
+
+/** Subagents' readings after a new one for `model`: its earlier one replaced, three at most. */
+export function withAgentSpeed(list: readonly string[], model: string, label: string): string[] {
+  const tag = `${model} (agent) · `
+  return [...list.filter(l => !l.startsWith(tag)), label].slice(-3)
+}
+
 // ---------------------------------------------------------------- settings (config.toml)
 
 export class ConfigError extends Error {}
