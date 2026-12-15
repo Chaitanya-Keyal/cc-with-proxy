@@ -8,7 +8,9 @@ import {
   buildPicker,
   checkModel,
   checkerChain,
+  sameModel,
   speedLabel,
+  withAgentSpeed,
   CLAUDE_CHECKER,
   isCheckerModel,
   claudeLimitsFrom,
@@ -428,4 +430,17 @@ test('response speed', () => {
   assert.equal(config('').show_speed, false)
   assert.equal(config('show_speed = true').show_speed, true)
   assert.throws(() => config('show_speed = "yes"'), ConfigError)
+})
+
+test('subagent speeds', () => {
+  assert.ok(sameModel('claude-opus-5-5[1m]', 'claude-opus-5-5'))
+  assert.ok(!sameModel('tff/kimi-k3.1-pro', 'claude-opus-5-5'))
+  assert.ok(!sameModel('', ''))
+  const kimi = 'tff/kimi (agent) · 70 tok/s · ttft 3.4s'
+  let list = withAgentSpeed([], 'tff/kimi', kimi)
+  list = withAgentSpeed(list, 'gpt/x', 'gpt/x (agent) · 40 tok/s · ttft 9.0s')
+  list = withAgentSpeed(list, 'tff/kimi', 'tff/kimi (agent) · 80 tok/s · ttft 2.0s')
+  assert.deepEqual(list, ['gpt/x (agent) · 40 tok/s · ttft 9.0s', 'tff/kimi (agent) · 80 tok/s · ttft 2.0s'])
+  for (const m of ['a/1', 'a/2', 'a/3']) list = withAgentSpeed(list, m, `${m} (agent) · 1 tok/s · ttft 0.0s`)
+  assert.equal(list.length, 3)
 })

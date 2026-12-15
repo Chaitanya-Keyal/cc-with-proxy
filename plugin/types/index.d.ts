@@ -4,6 +4,8 @@ declare module 'claude-code' {
     ccp: {
       /** The last model response's speed, drawn on the status line when show_speed is on. */
       speed: string
+      /** This turn's subagents on other models: each model's last response speed. */
+      agents: string[]
     }
   }
 }

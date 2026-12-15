@@ -17,7 +17,9 @@ import {
   buildPicker,
   checkModel,
   checkerChain,
+  sameModel,
   speedLabel,
+  withAgentSpeed,
   CLAUDE_CHECKER,
   isCheckerModel,
   claudeLimitsFrom,
@@ -58,6 +60,9 @@ const st = {
   proxyOnly: false,
   lines: [] as string[],
   routeLabel: undefined as string | undefined,
+  /** The main conversation's last measured model and turn (show_speed). */
+  speedModel: '',
+  speedTurn: '',
   routeTimer: undefined as ReturnType<EngineInterface['clock']['every']> | undefined,
 }
 
@@ -278,8 +283,10 @@ async function noteRoute($: EngineInterface, cfg: Config, model?: string): Promi
   $.ui.status(label)
 }
 
-/** The last model response's speed (show_speed), drawn dim on the status line. */
+/** The main conversation's last response speed (show_speed), drawn dim on the status line. */
 const SPEED = atom({ plugin: 'ccp', key: 'speed' } as const, '')
+/** This turn's subagents on other models: each model's last response speed, drawn after it. */
+const AGENT_SPEEDS = atom({ plugin: 'ccp', key: 'agents' } as const, [] as string[])
 
 function parseRequestBody(raw: unknown) {
   try {
@@ -450,11 +457,11 @@ export const register: Register = (on, options) => {
 
   // ------------------------------------------------------------ response speed (show_speed)
 
-  // Time each of the main conversation's model responses as it streams by, unchanged: its output
-  // tokens over its whole time, and the wait for its first chunk. Subagents' responses are left
-  // out, so the status line always shows the conversation you're in.
+  // Time each model response as it streams by, unchanged: its output tokens over its whole time,
+  // and the wait for its first chunk. The main conversation's is shown first; a subagent's only
+  // when it runs on another model, until the next prompt's first response.
   on('turn.step', async function* ($, e, next) {
-    const cfg = e.agentId ? null : await load($).catch(() => null)
+    const cfg = await load($).catch(() => null)
     if (!cfg?.show_speed) return yield* next(e)
     const started = Date.now()
     let first = 0
@@ -466,9 +473,23 @@ export const register: Register = (on, options) => {
     const result = await stream.result
     try {
       const usage = result.usage
-      const label = usage && speedLabel(usage.model || e.model, usage.output_tokens, started, first, Date.now())
-      if (label) {
+      const model = usage?.model || e.model
+      const end = Date.now()
+      if (!usage) return result
+      if (!e.agentId) {
+        const label = speedLabel(model, usage.output_tokens, started, first, end)
+        if (!label) return result
+        if (e.turnId !== st.speedTurn) {
+          st.speedTurn = e.turnId
+          await update($, AGENT_SPEEDS, () => [])
+        }
+        st.speedModel = model
         await update($, SPEED, () => label)
+        $.ui.log(`ccp speed: ${label}`, { to: 'debug' })
+      } else if (!sameModel(model, st.speedModel || (await $.session.model()) || '')) {
+        const label = speedLabel(`${model} (agent)`, usage.output_tokens, started, first, end)
+        if (!label) return result
+        await update($, AGENT_SPEEDS, list => withAgentSpeed(list, model, label))
         $.ui.log(`ccp speed: ${label}`, { to: 'debug' })
       }
     } catch {
@@ -480,7 +501,7 @@ export const register: Register = (on, options) => {
   // Draw it as one more dim row of the status line, or at the end of its last row where no row is
   // to spare. Fallback notices stay in ccp's pinned status, where they stand out.
   on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
-    const speed = await read($, SPEED)
+    const speed = [await read($, SPEED), ...(await read($, AGENT_SPEEDS))].filter(Boolean).join('  |  ')
     const { text, maxRows } = e.props
     if (!speed || maxRows < 1) return next(e)
     const own = text ? text.replace(/\n+$/, '') : ''
