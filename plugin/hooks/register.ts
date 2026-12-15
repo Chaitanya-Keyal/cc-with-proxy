@@ -302,17 +302,20 @@ function parseRequestBody(raw: unknown) {
 
 /**
  * Without a subscription a session can't run on a Claude model: its requests go to default_model.
- * A session that starts on one (a saved default, a resumed conversation, --model) or is switched to
- * one is moved to a proxy model with Claude Code's own /model, so the header, /model and the status
- * line say where its requests go. Not in a plain -p run, whose output stays the reply alone.
+ * A session that starts on one (a saved default, --model) or is switched to one (by the person, or
+ * restored by a resume) is moved to a proxy model with Claude Code's own /model, so the header,
+ * /model and the status line say where its requests go. Not in a plain -p run, whose output stays
+ * the reply alone. One move at a time, after any settings.json sync of ccp's in flight (/model also
+ * writes that file).
  */
 async function leaveClaude($: EngineInterface, cfg: Config, current?: string): Promise<void> {
-  if (cfg.subscription || st.leaving || !(await $.session.surfaces()).length) return
-  const to = proxySessionModel(cfg, current ?? await $.session.model(), await $.settings.read({ key: 'model' }).catch(() => undefined))
-  if (!to) return
+  if (cfg.subscription || st.leaving) return
   st.leaving = true
   try {
-    await $.command.run({ command: 'model', args: to })
+    if (!(await $.session.surfaces()).length) return
+    await st.syncing?.catch(() => {})
+    const to = proxySessionModel(cfg, current ?? await $.session.model(), await $.settings.read({ key: 'model' }).catch(() => undefined))
+    if (to) await $.command.run({ command: 'model', args: to })
   } finally {
     st.leaving = false
   }
@@ -344,14 +347,6 @@ export const register: Register = (on, options) => {
     }
     if (st.loadError) $.ui.log(`ccp: ${st.loadError}; proxy models won't work until it's fixed`)
     return next(e)
-  })
-
-  // A conversation resumed inside a running session (/resume) can bring its Claude model too.
-  on('session.load', async ($, e, next) => {
-    const r = await next(e)
-    const cfg = await load($).catch(() => null)
-    if (cfg && r.id) leaveClaudeLater($, cfg)
-    return r
   })
 
   // Leave the verdict to Claude Code. Never substitute the chat fallback for
@@ -580,7 +575,8 @@ export const register: Register = (on, options) => {
     $.ui.invalidate('command.describe')
     const cfg = await load($)
     if (cfg) await noteRoute($, cfg, e.to_model).catch(() => {})
-    if (cfg) leaveClaudeLater($, cfg, e.to_model)
+    // The person's switch, or a resume restoring a model; not Claude Code's own (a fallback, opusplan).
+    if (cfg && ['command', 'picker', 'resume'].includes(e.source)) leaveClaudeLater($, cfg, e.to_model)
     return next(e)
   }).catch(($, e, next) => next(e))
 
