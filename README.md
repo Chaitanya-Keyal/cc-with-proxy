@@ -89,6 +89,8 @@ default_model = "local/qwen3"
 
 If the first launch asks for a login, run `ANTHROPIC_AUTH_TOKEN=ccp-no-subscription claude -p /usage` once after configuring the plugin. This is a placeholder, not a credential. Restart `claude` to apply the plugin's startup settings. Only proxy rows appear; requests for built-in models, including background tasks, use `default_model`. If the routing config is invalid or proxy credentials are missing, model requests in no-subscription mode fail locally.
 
+Set `restrict_to_proxy_models = true` to also restrict model selection to the proxy's current models, `picker.extra`, `default_model` and configured checker models (`availableModels` in settings.json). Resuming a conversation that saved a Claude model then also switches the session to the available model — usually `default_model`, or a saved proxy preference — and Claude Code shows its own notice. Hidden models stay usable, an `availableModels` list you manage yourself is never overwritten, and the setting is off by default. Background requests that name a Claude model or another ID outside the list are no longer redirected by ccp, so include anything your workflows need.
+
 Claude Code has announced the end of its built-in local safety checker by February 16, 2027. Actions that need a check may then require a person or be refused.
 
 ## Data and removal

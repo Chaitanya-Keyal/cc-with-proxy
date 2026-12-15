@@ -26,6 +26,13 @@ subscription = true
 # itself (its starting model, background tasks such as titles, subagents).
 # default_model = "gpt/gpt-6"
 
+# Without a subscription: restrict Claude Code's model selection (availableModels in settings.json)
+# to the proxy's current models, picker.extra, default_model and configured checker models. This
+# also reconciles resumed sessions that saved a Claude model: Claude Code switches to the available
+# default (or your saved proxy preference) and says so. Hidden models remain available.
+# An existing availableModels you manage yourself is left untouched. Disabled by default.
+# restrict_to_proxy_models = true
+
 # Optional proxy model for Claude Code's local auto-mode checks. This applies even when you have
 # quota. If the subscription is absent or rate limited, actions requiring classification are denied
 # unless this checker is active. The chat fallback never serves as an implicit checker.

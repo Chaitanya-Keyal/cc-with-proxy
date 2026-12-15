@@ -25,8 +25,10 @@ import {
   managedEnv,
   modelsFrom,
   parseConfig,
+  planRestriction,
   planSettings,
   provider,
+  proxyModelList,
   proxyBody,
   proxyHeaders,
   proxyReset,
@@ -40,6 +42,7 @@ const PAUSED_KEY = 'paused_until'
 const LIMITS_KEY = 'claude_limits'
 /** The environment ccp last put in settings.json, so it can take back what it no longer needs. */
 const ENV_KEY = 'settings_env'
+const MODELS_KEY = 'settings_available_models'
 const LOG_LINES = 300
 
 // Per load of the module (a reload starts over, which is fine: everything here is re-read).
@@ -134,6 +137,7 @@ async function editSettings($: EngineInterface, change: (s: Record<string, any>)
  */
 async function syncSettings($: EngineInterface, cfg: Config): Promise<string> {
   let picker: ModelPicker | undefined
+  let models: [string, string][] | undefined
   let note: string
   try {
     const r = await $.http.fetch(cfg.proxy_url.replace(/\/+$/, '') + '/v1/models', {
@@ -142,7 +146,7 @@ async function syncSettings($: EngineInterface, cfg: Config): Promise<string> {
       redirect: 'manual',
     })
     if (!r.ok) throw new Error(`it answered ${r.status}`)
-    const models = modelsFrom(r.text)
+    models = modelsFrom(r.text, !cfg.subscription && cfg.restrict_to_proxy_models)
     picker = buildPicker(cfg, models)
     note = `${picker.options.length} ${picker.options.length === 1 ? 'model' : 'models'} in /model`
     for (const [id] of models) {
@@ -158,11 +162,21 @@ async function syncSettings($: EngineInterface, cfg: Config): Promise<string> {
     const env = managedEnv(cfg)
     const last = ((await $.store.get(ENV_KEY)) ?? {}) as Record<string, string>
     const previous = await $.store.get('settings_picker') as ModelPicker | undefined
+    const lastModels = await $.store.get(MODELS_KEY) as string[] | undefined
+    const wanted = proxyModelList(cfg, models, lastModels)
     let plan: ReturnType<typeof planSettings> | undefined
+    let restriction: ReturnType<typeof planRestriction> | undefined
     await editSettings($, s => {
       plan = planSettings(s, picker, env, last, previous)
-      return plan.settings
+      restriction = planRestriction(plan.settings ?? s, wanted, lastModels)
+      return restriction.settings ?? plan.settings
     })
+    if (restriction?.conflict) {
+      note += '; existing availableModels left unchanged'
+      $.ui.log('ccp: existing availableModels is not managed by ccp; leaving it unchanged')
+    }
+    if (restriction?.owned) await $.store.set(MODELS_KEY, restriction.owned)
+    else if (lastModels) await $.store.delete(MODELS_KEY)
     if (plan) {
       if (plan.ownedPicker) await $.store.set('settings_picker', plan.ownedPicker)
       else if (previous) await $.store.delete('settings_picker')
@@ -185,7 +199,12 @@ function refresh($: EngineInterface, cfg: Config): Promise<string> {
 async function removeFromSettings($: EngineInterface): Promise<string> {
   const last = ((await $.store.get(ENV_KEY)) ?? {}) as Record<string, string>
   const picker = await $.store.get('settings_picker') as ModelPicker | undefined
-  const changed = await editSettings($, s => removeSettings(s, last, picker))
+  const lastModels = await $.store.get(MODELS_KEY) as string[] | undefined
+  const changed = await editSettings($, s => {
+    const cleaned = removeSettings(s, last, picker)
+    return planRestriction(cleaned ?? s, undefined, lastModels).settings ?? cleaned
+  })
+  await $.store.delete(MODELS_KEY)
   await $.store.delete('settings_picker')
   await $.store.delete(ENV_KEY)
   return changed ? `Removed ccp's /model list and settings from ${st.settingsPath}` : `Nothing of ccp's in ${st.settingsPath}`

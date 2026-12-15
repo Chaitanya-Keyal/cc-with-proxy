@@ -16,6 +16,7 @@ export type Picker = {
 export type Config = {
   proxy_url: string
   subscription: boolean
+  restrict_to_proxy_models: boolean
   default_model: string
   auto_mode_model: string
   auto_mode_fallbacks: string[]
@@ -271,8 +272,11 @@ export function claudeLimitsFrom(headers: Record<string, string>, now: number): 
 
 export class ConfigError extends Error {}
 
+const isProxy = (id: string) => /^[^/\s*]+\/[^\s*]+$/.test(id) && id !== NO_CHECK_MODEL
+
 const DEFAULTS = {
   subscription: true,
+  restrict_to_proxy_models: false,
   default_model: '',
   auto_mode_model: '',
   auto_mode_fallbacks: [] as string[],
@@ -311,7 +315,6 @@ export function parseConfig(raw: Record<string, unknown>, proxyUrl: string, stat
     }
   }
   const cfg = { ...out, picker, proxy_url: proxyUrl.replace(/\/+$/, ''), state_dir: stateDir } as Config
-  const isProxy = (id: string) => /^[^/\s*]+\/[^\s*]+$/.test(id) && id !== NO_CHECK_MODEL
   if (cfg.on_limit && !['deny', 'api-key'].includes(cfg.on_limit) && !isProxy(cfg.on_limit)) {
     throw new ConfigError('on_limit should be deny, api-key or a proxy model id')
   }
@@ -333,6 +336,10 @@ export function parseConfig(raw: Record<string, unknown>, proxyUrl: string, stat
   }
   if (!cfg.subscription && cfg.auto_mode_model && !cfg.auto_mode_model.includes('/')) {
     throw new ConfigError('without a subscription, auto_mode_model must be a proxy model id')
+  }
+  if (!cfg.subscription && cfg.restrict_to_proxy_models &&
+      (!isProxy(cfg.default_model) || (cfg.auto_mode_model && !isProxy(cfg.auto_mode_model)))) {
+    throw new ConfigError('restrict_to_proxy_models requires valid proxy ids for the default and any checker')
   }
   if ([...cfg.fast, ...cfg.keep_mcp, ...picker.hide].some(v => typeof v !== 'string')) {
     throw new ConfigError('fast, keep_mcp and picker.hide must contain only strings')
@@ -398,15 +405,48 @@ export function buildPicker(cfg: Config, models: [string, string][]): ModelPicke
 }
 
 /** The proxy's /v1/models answer as [id, display name]; throws when it isn't a model list. */
-export function modelsFrom(text: string): [string, string][] {
-  const data = JSON.parse(text)?.data
+export function modelsFrom(text: string, requireComplete = false): [string, string][] {
+  const response = JSON.parse(text)
+  const data = response?.data
   if (!Array.isArray(data)) throw new Error("the proxy's answer has no model list")
+  if (requireComplete && (response.has_more || response.next_page_token ||
+      data.some(m => !m || typeof m.id !== 'string' || !m.id.trim() || (m.id.includes('/') && !isProxy(m.id))) ||
+      !data.some(m => isProxy(m.id)))) {
+    throw new Error('empty or incomplete proxy model list')
+  }
   return data
     .filter((m: any) => m && typeof m.id === 'string')
     .map((m: any) => [m.id, typeof m.display_name === 'string' && m.display_name ? m.display_name : m.id])
 }
 
 type Settings = Record<string, any>
+
+/** Picker visibility isn't permission: hidden models can still be used by agents and checkers.
+ * On a failed refresh keep the last catalog, including any newly configured checker. */
+export function proxyModelList(cfg: Config, models?: [string, string][], previous?: string[]): string[] | undefined {
+  if (cfg.subscription || !cfg.restrict_to_proxy_models) return
+  const ids = models?.map(([id]) => id).filter(isProxy)
+  const catalog = ids?.length ? ids : previous
+  if (!catalog?.length) return
+  return [...new Set([
+    ...catalog, ...cfg.picker.extra.map(row => row.model),
+    cfg.default_model, cfg.auto_mode_model, ...cfg.auto_mode_fallbacks,
+  ].filter(isProxy))].sort()
+}
+
+/** Only change or remove the exact list we last wrote. Even an identical pre-existing list is the user's. */
+export function planRestriction(s: Settings, wanted?: string[], previous?: string[]) {
+  if (Object.hasOwn(s, 'availableModels') && (!previous || JSON.stringify(s.availableModels) !== JSON.stringify(previous))) {
+    return { settings: null, owned: undefined, conflict: !!wanted }
+  }
+  if (JSON.stringify(s.availableModels) === JSON.stringify(wanted)) {
+    return { settings: null, owned: wanted, conflict: false }
+  }
+  const settings = { ...s }
+  if (wanted) settings.availableModels = wanted
+  else delete settings.availableModels
+  return { settings, owned: wanted, conflict: false }
+}
 
 // Claude Code can reorder object keys on save. Only the order of the rows matters.
 function pickerJSON(value: unknown): string | undefined {

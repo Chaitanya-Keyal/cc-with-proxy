@@ -298,6 +298,7 @@ def main():
         env = r.settings().get("env", {})
         check("no subscription: settings env", env.get("ANTHROPIC_DEFAULT_MODEL") == "local/qwen3"
               and env.get("CLAUDE_CODE_AUTO_MODE_SERVER") == "0" and "ANTHROPIC_AUTH_TOKEN" in env, env)
+        check("proxy-only restriction is opt-in", "availableModels" not in r.settings())
         code, out = r.claude()
         a, p = r.requests()
         check("no subscription: answered", code == 0 and "pong" in out, out[-300:])
@@ -328,6 +329,26 @@ def main():
         check("uninstall cleans managed settings with an unset proxy option", p.returncode == 0
               and "modelPicker" not in settings and "ANTHROPIC_AUTH_TOKEN" not in settings.get("env", {})
               and "ccp@cc-with-proxy" not in settings.get("enabledPlugins", {}), p.stdout + p.stderr)
+    finally:
+        r.stop()
+
+    # Restricting model selection is separate from hiding the built-in picker rows.
+    base = 'subscription = false\ndefault_model = "local/qwen3"\nauto_mode_model = "review/check"\n'
+    restricted = base + 'restrict_to_proxy_models = true\n'
+    r = Run(restricted, login=False)
+    try:
+        r.claude(prompt='/usage', extra_env={'ANTHROPIC_AUTH_TOKEN': 'ccp-no-subscription'})
+        check('proxy-only list includes the checker', r.settings().get('availableModels') == ['local/qwen3', 'review/check'])
+        _, out = r.claude('--model', 'claude-opus-5-5', prompt='/model')
+        check('unavailable Claude selection resolves to the proxy', 'Qwen3' in out and not any(r.requests()), out[:300])
+        Path(r.config).write_text(base)
+        r.claude(prompt='/usage')
+        check('disabling the restriction releases the list', 'availableModels' not in r.settings())
+        Path(r.config).write_text(restricted)
+        r.claude(prompt='/usage')
+        check('restriction can be re-enabled', 'availableModels' in r.settings())
+        r.claude(prompt='/usage', extra_env={'CCP_UNINSTALL': '1'})
+        check('uninstall releases the proxy-only list', r.settings() == r.base)
     finally:
         r.stop()
 

@@ -12,7 +12,9 @@ import {
   managedEnv,
   modelsFrom,
   parseConfig,
+  planRestriction,
   planSettings,
+  proxyModelList,
   removeSettings,
   updateSettings,
   decide,
@@ -30,6 +32,7 @@ import { TomlError, parseToml } from '../plugin/hooks/toml.ts'
 const base: Config = {
   proxy_url: 'http://proxy',
   subscription: true,
+  restrict_to_proxy_models: false,
   default_model: '',
   on_limit: 'deny',
   fallbacks: {},
@@ -397,4 +400,71 @@ test('settings sync claims only settings it actually manages', () => {
   assert.equal(unchanged.settings, null)
   assert.deepEqual(unchanged.ownedPicker, picker)
   assert.deepEqual(unchanged.ownedEnv, myEnv)
+})
+
+test('proxy-only model restriction: opt-in config', () => {
+  const off = config('subscription = false\ndefault_model = "gpt/a"')
+  assert.equal(off.restrict_to_proxy_models, false)
+  assert.equal(proxyModelList(off, [['gpt/a', 'A']]), undefined)
+  const on = config('subscription = false\ndefault_model = "gpt/a"\nrestrict_to_proxy_models = true\n'
+    + 'auto_mode_model = "gpt/check"\nauto_mode_fallbacks = ["local/checker", "claude-sonnet-5-5"]\n')
+  assert.equal(on.restrict_to_proxy_models, true)
+  // restricted mode needs a valid proxy default and checker
+  assert.throws(() => config('subscription = false\ndefault_model = "not-prefixed"\nrestrict_to_proxy_models = true'), ConfigError)
+  assert.throws(() => config('subscription = false\ndefault_model = "gpt/"\nrestrict_to_proxy_models = true'), ConfigError)
+  assert.throws(() => config('subscription = false\ndefault_model = "gpt/a"\nrestrict_to_proxy_models = "yes"'), ConfigError)
+  // the list only applies to proxy-only mode
+  assert.equal(proxyModelList({ ...on, subscription: true }, [['gpt/a', 'A']]), undefined)
+})
+
+test('proxy-only model list includes hidden and extra models and the checker', () => {
+  const c = cfg({
+    subscription: false, restrict_to_proxy_models: true, default_model: 'gpt/a', auto_mode_model: 'gpt/check',
+    auto_mode_fallbacks: ['local/checker', 'claude-sonnet-5-5'],
+    picker: { ...base.picker, extra: [{ model: 'local/extra', label: 'Extra' }], hide: ['gpt/*'] },
+  })
+  const catalog: [string, string][] = [['gpt/a', 'A'], ['gpt/b', 'B'], ['local/extra', 'Extra'], ['unprefixed', 'U']]
+  assert.deepEqual(proxyModelList(c, catalog), ['gpt/a', 'gpt/b', 'gpt/check', 'local/checker', 'local/extra'])
+  // proxy unavailable, last list known: keep it and add a newly configured checker
+  assert.deepEqual(proxyModelList({ ...c, default_model: 'gpt/new' }, undefined, ['gpt/a', 'local/extra']),
+    ['gpt/a', 'gpt/check', 'gpt/new', 'local/checker', 'local/extra'])
+  // no catalog and nothing remembered: leave the setting untouched
+  assert.equal(proxyModelList(c, []), undefined)
+  assert.equal(proxyModelList(c, [], undefined), undefined)
+})
+
+test('proxy-only list rejects empty, incomplete and malformed catalogs', () => {
+  const ok = JSON.stringify({ data: [{ id: 'gpt/a' }, { id: 'local/b' }] })
+  assert.deepEqual(modelsFrom(ok, true), [['gpt/a', 'gpt/a'], ['local/b', 'local/b']])
+  for (const bad of [
+    JSON.stringify({ data: [] }),
+    JSON.stringify({ data: [{ id: 'unprefixed' }] }),
+    JSON.stringify({ data: [{ id: 'gpt/a' }, { id: 'gpt/b c' }] }),
+    JSON.stringify({ data: [{ id: 'gpt/a' }, {}] }),
+    JSON.stringify({ data: [{ id: 'gpt/a' }], has_more: true }),
+    JSON.stringify({ data: [{ id: 'gpt/a' }], next_page_token: 'next' }),
+  ]) {
+    assert.throws(() => modelsFrom(bad, true), /incomplete|no model list/, bad)
+  }
+  assert.deepEqual(modelsFrom(JSON.stringify({ data: [{ id: 'unprefixed' }] })), [['unprefixed', 'unprefixed']])
+})
+
+test('proxy-only list owns only its own availableModels', () => {
+  const wanted = ['gpt/a', 'gpt/check']
+  const set = planRestriction({ theme: 'dark' }, wanted)
+  assert.deepEqual(set.settings, { theme: 'dark', availableModels: wanted })
+  assert.deepEqual(set.owned, wanted)
+  assert.equal(set.conflict, false)
+  // nothing to change once it matches
+  assert.equal(planRestriction(set.settings!, wanted, wanted).settings, null)
+  // a user-managed list (or one edited since) is never touched
+  const foreign = { availableModels: ['gpt/other'] }
+  assert.deepEqual(planRestriction(foreign, wanted), { settings: null, owned: undefined, conflict: true })
+  assert.equal(planRestriction(foreign, undefined, undefined).settings, null)
+  assert.equal(planRestriction({ availableModels: wanted }, wanted).settings, null)
+  // removal only restores when the list is still ours
+  assert.deepEqual(planRestriction(set.settings!, undefined, wanted).settings, { theme: 'dark' })
+  assert.equal(planRestriction({ availableModels: ['edited'] }, undefined, wanted).settings, null)
+  // opt-out with nothing to remove is a no-op
+  assert.equal(planRestriction({ theme: 'dark' }, undefined, undefined).settings, null)
 })
