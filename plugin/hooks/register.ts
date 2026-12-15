@@ -7,6 +7,7 @@
 //   - switches Claude requests to `on_limit` once Anthropic says the subscription limit is reached
 //   - answers /fast on proxy models (OpenAI's priority tier) and /usage (Claude, ChatGPT and proxy)
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
+import { atom, read, update } from 'claude-code'
 import {
   type ClaudeLimits,
   type Config,
@@ -16,6 +17,7 @@ import {
   buildPicker,
   checkModel,
   checkerChain,
+  speedLabel,
   CLAUDE_CHECKER,
   isCheckerModel,
   claudeLimitsFrom,
@@ -276,6 +278,9 @@ async function noteRoute($: EngineInterface, cfg: Config, model?: string): Promi
   $.ui.status(label)
 }
 
+/** The last model response's speed (show_speed), drawn dim on the status line. */
+const SPEED = atom({ plugin: 'ccp', key: 'speed' } as const, '')
+
 function parseRequestBody(raw: unknown) {
   try {
     return typeof raw === 'string' ? JSON.parse(raw) : undefined
@@ -441,6 +446,46 @@ export const register: Register = (on, options) => {
     const proxyOnly = st.proxyOnly || (isModelTraffic && await $.env.get('ANTHROPIC_AUTH_TOKEN') === NO_LOGIN_TOKEN)
     if (!proxyModel && !(isModelTraffic && (proxyOnly || st.loadError))) return next(e)
     return { value: errorResponse(502, `ccp's mod failed (${next.error?.kind ?? 'error'}), so this request wasn't sent; see claude --debug`) }
+  })
+
+  // ------------------------------------------------------------ response speed (show_speed)
+
+  // Time each model response as it streams by, unchanged: its output tokens over its whole time,
+  // and the wait for its first chunk.
+  on('turn.step', async function* ($, e, next) {
+    const cfg = await load($).catch(() => null)
+    if (!cfg?.show_speed) return yield* next(e)
+    const started = Date.now()
+    let first = 0
+    const stream = next(e)
+    for await (const chunk of stream) {
+      if (!first && chunk.kind !== 'engine') first = Date.now()
+      yield chunk
+    }
+    const result = await stream.result
+    try {
+      const usage = result.usage
+      const label = usage && speedLabel(usage.model || e.model, usage.output_tokens, started, first, Date.now())
+      if (label) {
+        await update($, SPEED, () => label)
+        $.ui.log(`ccp speed: ${label}`, { to: 'debug' })
+      }
+    } catch {
+      // A speed reading is never worth failing the response over.
+    }
+    return result
+  })
+
+  // Draw it as one more dim row of the status line, or at the end of its last row where no row is
+  // to spare. Fallback notices stay in ccp's pinned status, where they stand out.
+  on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
+    const speed = await read($, SPEED)
+    const { text, maxRows } = e.props
+    if (!speed || maxRows < 1) return next(e)
+    const own = text ? text.replace(/\n+$/, '') : ''
+    const rows = own ? own.split('\n').length : 0
+    const drawn = !own ? speed : rows < maxRows ? `${own}\n${speed}` : `${own}  ·  ${speed}`
+    return next({ ...e, props: { ...e.props, text: drawn } })
   })
 
   // ------------------------------------------------------------ /fast

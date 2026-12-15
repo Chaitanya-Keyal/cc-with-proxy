@@ -358,6 +358,18 @@ def main():
     code, out, a, p, _ = scenario("broken settings", "nope = 1\n", "--model", "local/qwen3")
     check("broken settings: refused", "unknown setting" in out and not p and not a, out[-300:])
 
+    # 11. show_speed: each response's speed is measured for the status line; off by default.
+    for on in (True, False):
+        r = Run("show_speed = true\n" if on else "")
+        try:
+            log = os.path.join(r.tmp, "debug.log")
+            code, out = r.claude("--model", "local/qwen3", "--debug-file", log)
+            lines = [l for l in open(log, errors="replace") if "ccp speed: " in l] if os.path.exists(log) else []
+            shown = any("local/qwen3 · " in l and " tok/s · ttft " in l for l in lines)
+            check(f"show_speed {'on' if on else 'off'}", code == 0 and "pong" in out and shown == on, lines[-1:] or out[-200:])
+        finally:
+            r.stop()
+
     print("ALL PASS" if not failures else f"{len(failures)} FAILED: {', '.join(failures)}")
     sys.exit(1 if failures else 0)
 
