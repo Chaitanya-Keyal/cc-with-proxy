@@ -319,6 +319,10 @@ export const register: Register = (on, options) => {
     if (checker === NO_CHECK_MODEL || (checker !== CLAUDE_CHECKER && checker !== await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL'))) {
       return { decision: 'deny', reason: 'No active proxy safety checker. Set auto_mode_model in config.toml and restart Claude Code, or use Manual mode.' }
     }
+    if (checker === CLAUDE_CHECKER && checkerChain(cfg, checker).length === 1
+      && (await pausedUntil($, 'Claude', true)) > Date.now() / 1000) {
+      return { decision: 'deny', reason: 'No active proxy safety checker while Claude is rate-limited. Set auto_mode_model in config.toml, or use Manual mode.' }
+    }
     checkerInFlight = checker
     checksInFlight++
     try {
