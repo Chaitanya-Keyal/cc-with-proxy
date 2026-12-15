@@ -171,14 +171,17 @@ export function proxyHeaders(headers: Record<string, string>, key: string, sessi
 type Obj = Record<string, any>
 
 /**
- * Body for the proxy: the proxy model, no safety-review request, no account metadata, deferred
- * tools resolved the way Anthropic's server would, and the tool list cut to a provider's limit.
- * `speed: "fast"` goes out only when `fast` says so, never because Claude Code sent it.
+ * Body for the proxy: the proxy model, no safety-review request, no account metadata, no
+ * Anthropic-only continuation fields (`thread`, `diagnostics`), deferred tools resolved the way
+ * Anthropic's server would, and the tool list cut to a provider's limit. `speed: "fast"` goes
+ * out only when `fast` says so, never because Claude Code sent it.
  */
 export function proxyBody(body: Obj, target: string, cfg: Config, fast: boolean, log?: (s: string) => void): Obj {
   const o: Obj = { ...body }
   delete o.safeguards
   delete o.metadata
+  delete o.thread
+  delete o.diagnostics
   delete o.speed
   const model = target.endsWith(FAST_SUFFIX) ? target.slice(0, -FAST_SUFFIX.length) : target
   if (fast) o.speed = 'fast'

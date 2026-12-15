@@ -156,7 +156,8 @@ def main():
         check("proxy model: no Claude login", "authorization" not in r["headers"] and "cookie" not in r["headers"],
               [k for k in r["headers"] if k in ("authorization", "cookie")])
         check("proxy model: no oauth beta", "oauth" not in r["headers"].get("anthropic-beta", ""))
-        check("proxy model: no metadata or safeguards", not {"metadata", "safeguards"} & set(r["json"]))
+        check("proxy model: no metadata, safeguards, thread or diagnostics",
+              not {"metadata", "safeguards", "thread", "diagnostics"} & set(r["json"]))
         check("proxy model: tool limit", len(r["json"].get("tools", [])) <= 5, len(r["json"].get("tools", [])))
         check("proxy model: no fast unless asked", "speed" not in r["json"])
 

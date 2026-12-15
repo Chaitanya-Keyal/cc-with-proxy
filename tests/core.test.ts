@@ -168,10 +168,15 @@ test('proxy headers: no Claude credentials, the proxy key, filtered betas', () =
 })
 
 test('body rewrite', () => {
-  const out = proxyBody({ model: 'claude-x', safeguards: { a: 1 }, metadata: { user_id: 'u' }, messages: [] }, 'local/qwen3', cfg(), false)
+  const out = proxyBody({
+    model: 'claude-x', safeguards: { a: 1 }, metadata: { user_id: 'u' }, thread: { id: 't1' },
+    diagnostics: { previous_message_id: 'm1' }, messages: [],
+  }, 'local/qwen3', cfg(), false)
   assert.equal(out.model, 'local/qwen3')
   assert.equal('safeguards' in out, false)
   assert.equal('metadata' in out, false)
+  assert.equal('thread' in out, false)
+  assert.equal('diagnostics' in out, false)
   assert.deepEqual(out.messages, [])
 })
 
