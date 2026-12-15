@@ -62,7 +62,7 @@ keep_mcp = ["docs"]
 
 - **Claude:** unprefixed models go to Claude Code's normal destination. `on_limit = "deny"` leaves a subscription limit intact. Set it to a proxy ID to retry the affected request there immediately and use that model until reset. `"api-key"` uses the same model under `api_prefix` and can incur API charges. A fallback sends the conversation to the proxy.
 - **Proxy:** ccp removes Claude credentials, account metadata and Anthropic-specific safety-review fields, adds the proxy key and preserves the session ID for prompt caching. Deferred tools become available when referenced. Tool limits favor built-ins, previously used tools and then `keep_mcp` servers.
-- **Auto mode:** when the subscription is limited or absent, actions requiring a classifier are denied unless `auto_mode_model` names an active proxy checker. The chat fallback is not a checker. Set `auto_mode_model` only to a model you trust with tool decisions and conversation context. This setting selects Claude Code's local checker even outside a limit; a temporary limit does not change your login. Claude Code decides the verdict. Use Manual mode if checks are unavailable.
+- **Auto mode:** with a subscription, Claude Code's own classifier checks actions on Claude as usual. While Claude is rate-limited, the plugin sends those checks to `auto_mode_model`, then `auto_mode_fallbacks`; without a backup they fail and Claude Code denies the action. Without a subscription, `auto_mode_model` is the checker and actions needing a check are denied if it is unset. The chat fallback is never a checker. Set these only to models you trust with tool decisions and conversation context. Claude Code decides the verdict. Use Manual mode if checks are unavailable.
 - **Picker:** `picker.sources`, `picker.tiers`, `picker.hide` and `picker.extra` control ordering, labels, model behavior and visibility. Unprefixed proxy IDs are skipped. Claude Code can hide IDs containing `claude-fable` on plans without Fable; give them a different alias on the proxy.
 
 For [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI), set a prefix on each upstream and enable `routing.force-model-prefix`. `display_name` supplies the picker label. `speed: "fast"` requests OpenAI's priority tier, which can consume your plan faster.
@@ -90,10 +90,10 @@ Set `auto_mode_fallbacks` alongside `auto_mode_model`, before any TOML tables:
 
 ```toml
 auto_mode_model = "gpt/checker"
-auto_mode_fallbacks = ["claude-sonnet-5-5", "local/checker"]
+auto_mode_fallbacks = ["local/checker"]
 ```
 
-For Claude Code's local safety checks, the plugin skips providers in cooldown and tries the next checker on a rate-limit response. A Claude throttle that doesn't exhaust the subscription pauses only the checker, not chat. Claude is skipped without a subscription. This list never applies to chat, and an invalid verdict does not trigger another attempt. Claude Code still decides whether to allow the action. Every listed checker may receive tool inputs and conversation context.
+With a subscription, checks run on Claude first, then `gpt/checker`, then `local/checker`. Without one, they start at `auto_mode_model` and Claude entries are skipped. The plugin skips providers in cooldown and tries the next checker on a rate-limit response. A Claude throttle that doesn't exhaust the subscription pauses only the checker, not chat. Each prefix is one quota pool, so a second model from a pool already in the chain is skipped. This list never applies to chat, and an invalid verdict does not trigger another attempt. Claude Code still decides whether to allow the action. Every listed checker may receive tool inputs and conversation context.
 
 ## Without a Claude subscription
 

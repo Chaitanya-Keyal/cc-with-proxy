@@ -38,10 +38,23 @@ export function glob(pattern: string, s: string): boolean {
   return pattern.endsWith('*') ? s.startsWith(pattern.slice(0, -1)) : pattern === s
 }
 
-/** With no usable plan, only an explicitly selected proxy may handle auto-mode checks. */
-export function checkModel(cfg: Config, paused: boolean): string | null {
-  if (cfg.subscription && !paused) return null
+/** Stands for whichever Claude model Claude Code's own classifier picks. */
+export const CLAUDE_CHECKER = 'Claude'
+
+/**
+ * The first auto-mode checker. With a subscription, Claude Code's own classifier on Claude
+ * (backed by `auto_mode_model` and its fallbacks during a limit); without one, only an
+ * explicitly selected proxy.
+ */
+export function checkModel(cfg: Config): string {
+  if (cfg.subscription) return CLAUDE_CHECKER
   return cfg.auto_mode_model.includes('/') ? cfg.auto_mode_model : NO_CHECK_MODEL
+}
+
+/** Whether a request made while judging is the classifier's call to `checker`. */
+export function isCheckerModel(checker: string, model: string | undefined): model is string {
+  if (!checker || !model) return false
+  return checker === CLAUDE_CHECKER ? provider(model) === 'Claude' : model === checker
 }
 
 /** Where a request goes: `null` for Anthropic, else the proxy model id. */
@@ -82,10 +95,14 @@ export function routeChain(cfg: Config, model: string): string[] {
   return chain
 }
 
-/** Independent checker chain; never re-use a chat route or an unavailable subscription. */
+/**
+ * Independent checker chain; never re-use a chat route or an unavailable subscription.
+ * A Claude first checker is backed by `auto_mode_model`, then `auto_mode_fallbacks`.
+ */
 export function checkerChain(cfg: Config, primary: string): string[] {
   const seen = new Set<string>()
-  return [primary, ...cfg.auto_mode_fallbacks].filter(id => {
+  return [primary, cfg.auto_mode_model, ...cfg.auto_mode_fallbacks].filter(id => {
+    if (!id || id === NO_CHECK_MODEL) return false
     const pool = provider(id)
     if ((!cfg.subscription && pool === 'Claude') || seen.has(pool)) return false
     seen.add(pool)
@@ -325,8 +342,11 @@ export function parseConfig(raw: Record<string, unknown>, proxyUrl: string, stat
   if (!cfg.subscription && !cfg.default_model.includes('/')) {
     throw new ConfigError('without a subscription, set default_model to a proxy model id (e.g. gpt/gpt-6)')
   }
-  if (cfg.auto_mode_fallbacks.length && !isProxy(cfg.auto_mode_model)) {
-    throw new ConfigError('auto_mode_fallbacks requires auto_mode_model to name a proxy model')
+  if (!cfg.subscription && cfg.auto_mode_fallbacks.length && !isProxy(cfg.auto_mode_model)) {
+    throw new ConfigError('without a subscription, auto_mode_fallbacks requires auto_mode_model to name a proxy model')
+  }
+  if (cfg.subscription && cfg.auto_mode_model && !isProxy(cfg.auto_mode_model)) {
+    throw new ConfigError('with a subscription, Claude already checks first: auto_mode_model must be a proxy model id')
   }
   if (cfg.auto_mode_fallbacks.some(id => typeof id !== 'string' || !(isProxy(id) || /^claude-[\w.-]+$/.test(id)))) {
     throw new ConfigError('auto_mode_fallbacks needs a list of proxy or claude- model ids')
@@ -356,8 +376,9 @@ export function managedEnv(cfg: Config): Record<string, string> {
     env.CLAUDE_CODE_AUTO_MODE_SERVER = '0' // Anthropic's server-side review needs a Claude login
     env.ANTHROPIC_DEFAULT_MODEL = cfg.default_model
   }
-  const check = cfg.auto_mode_model || (cfg.subscription ? '' : NO_CHECK_MODEL)
-  if (check) env.CLAUDE_CODE_AUTO_MODE_MODEL = check
+  // With a subscription Claude Code keeps its own Claude classifier; the plugin moves those
+  // requests to auto_mode_model and its fallbacks only while Claude is rate-limited.
+  if (!cfg.subscription) env.CLAUDE_CODE_AUTO_MODE_MODEL = cfg.auto_mode_model || NO_CHECK_MODEL
   return env
 }
 
