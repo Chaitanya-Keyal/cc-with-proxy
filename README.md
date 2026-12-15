@@ -2,7 +2,7 @@
 
 `ccp` is a Claude Code plugin. Run `claude` as usual and use `/model` to switch between your Claude subscription and models served by your proxy, even in the middle of a conversation. Your choice stays saved unless you switch for the session only.
 
-You need Claude Code with mods (tested on 2.1.346) and a proxy that accepts Anthropic Messages requests at `/v1/messages` and lists models at `/v1/models`. Give every proxy model a prefixed ID such as `local/qwen3`. There's no separate launcher or local service to run.
+You need Claude Code with mods (tested on 2.1.347) and a proxy that accepts Anthropic Messages requests at `/v1/messages` and lists models at `/v1/models`. Give every proxy model a prefixed ID such as `local/qwen3`. There's no separate launcher or local service to run.
 
 ## Install
 
