@@ -18,7 +18,7 @@ import {
   checkModel,
   checkerChain,
   sameModel,
-  speedLabel,
+  SessionSpeeds,
   withAgentSpeed,
   CLAUDE_CHECKER,
   isCheckerModel,
@@ -63,6 +63,7 @@ const st = {
   /** The main conversation's last measured model and turn (show_speed). */
   speedModel: '',
   speedTurn: '',
+  speeds: new SessionSpeeds(),
   routeTimer: undefined as ReturnType<EngineInterface['clock']['every']> | undefined,
 }
 
@@ -476,9 +477,9 @@ export const register: Register = (on, options) => {
       const model = usage?.model || e.model
       const end = Date.now()
       if (!usage) return result
+      const label = st.speeds.record(model, usage.output_tokens, started, first, end, !!e.agentId)
+      if (!label) return result
       if (!e.agentId) {
-        const label = speedLabel(model, usage.output_tokens, started, first, end)
-        if (!label) return result
         if (e.turnId !== st.speedTurn) {
           st.speedTurn = e.turnId
           await update($, AGENT_SPEEDS, () => [])
@@ -487,8 +488,6 @@ export const register: Register = (on, options) => {
         await update($, SPEED, () => label)
         $.ui.log(`ccp speed: ${label}`, { to: 'debug' })
       } else if (!sameModel(model, st.speedModel || (await $.session.model()) || '')) {
-        const label = speedLabel(`${model} (agent)`, usage.output_tokens, started, first, end)
-        if (!label) return result
         await update($, AGENT_SPEEDS, list => withAgentSpeed(list, model, label))
         $.ui.log(`ccp speed: ${label}`, { to: 'debug' })
       }
@@ -609,6 +608,9 @@ export const register: Register = (on, options) => {
     } catch {}
     if (!chatgpt.length && !codex) chatgpt = ['ChatGPT plan', '  install codex-profiles (npm i -g codex-profiles) to see its limits here']
     if (chatgpt.length) out.push('', ...chatgpt)
+
+    const speeds = st.speeds.rows()
+    if (speeds.length) out.push('', 'Session speed (medians)', ...speeds)
 
     out.push('', 'Proxy')
     out.push(`  ${cfg.proxy_url} · ${proxy}`)

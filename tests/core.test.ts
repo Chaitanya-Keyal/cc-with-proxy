@@ -9,7 +9,7 @@ import {
   checkModel,
   checkerChain,
   sameModel,
-  speedLabel,
+  SessionSpeeds,
   withAgentSpeed,
   CLAUDE_CHECKER,
   isCheckerModel,
@@ -44,6 +44,7 @@ const base: Config = {
   max_tools: {},
   keep_mcp: [],
   fast: [],
+  show_speed: false,
   picker: { sources: [], tiers: [], default_behaves_as: 'claude-sonnet-5-5', extra: [], hide: [] },
   state_dir: '/tmp',
 }
@@ -420,16 +421,33 @@ test('settings sync claims only settings it actually manages', () => {
 })
 
 test('response speed', () => {
+  const speeds = new SessionSpeeds()
   // 350 tokens in 3.5 s, the first after 1.5 s (hidden reasoning counts against the whole time).
-  assert.equal(speedLabel('gpt/x', 350, 1000, 2500, 4500), 'gpt/x · 100 tok/s · ttft 1.5s')
-  assert.equal(speedLabel('gpt/x', 50, 0, 990, 1000), 'gpt/x · 50 tok/s · ttft 1.0s')
+  assert.equal(speeds.record('gpt/x', 350, 1000, 2500, 4500), 'gpt/x · 100 tok/s · ttft 1.5s')
+  assert.equal(speeds.record('gpt/x', 50, 0, 990, 1000), 'gpt/x · 50 tok/s · ttft 1.0s')
   // No first chunk seen: timed from the start.
-  assert.equal(speedLabel('gpt/x', 30, 0, 0, 3000), 'gpt/x · 10 tok/s · ttft 0.0s')
-  assert.equal(speedLabel('gpt/x', 0, 0, 10, 1000), undefined)
-  assert.equal(speedLabel('gpt/x', 10, 1000, 1000, 1000), undefined)
+  assert.equal(speeds.record('gpt/x', 30, 0, 0, 3000), 'gpt/x · 10 tok/s · ttft 0.0s')
+  assert.equal(speeds.record('gpt/x', 0, 0, 10, 1000), undefined)
+  assert.equal(speeds.record('gpt/x', 10, 1000, 1000, 1000), undefined)
   assert.equal(config('').show_speed, false)
   assert.equal(config('show_speed = true').show_speed, true)
   assert.throws(() => config('show_speed = "yes"'), ConfigError)
+})
+
+test('/usage shows per-model session medians including agents, without rounding samples first', () => {
+  const speeds = new SessionSpeeds()
+  speeds.record('empty', 0, 0, 5, 500)
+  assert.deepEqual(speeds.rows(), [])
+  speeds.record('local/a[1m]', 104, 0, 600, 10000)
+  speeds.record('local/a', 125, 0, 200, 10000, true)
+  assert.equal(speeds.record('local/b', 50, 0, 300, 1000, true), 'local/b (agent) · 50 tok/s · ttft 0.3s')
+  assert.deepEqual(speeds.rows(), [
+    '  local/a · 11 tok/s · ttft 0.4s · 2 responses',
+    '  local/b · 50 tok/s · ttft 0.3s · 1 response',
+  ])
+  speeds.record('local/a', 9000, 0, 100, 1000)
+  assert.equal(speeds.rows()[0], '  local/a · 13 tok/s · ttft 0.2s · 3 responses')
+  assert.deepEqual(new SessionSpeeds().rows(), [])
 })
 
 test('subagent speeds', () => {

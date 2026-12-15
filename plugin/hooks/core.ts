@@ -288,22 +288,49 @@ export function claudeLimitsFrom(headers: Record<string, string>, now: number): 
 
 // ---------------------------------------------------------------- response speed
 
-/**
- * One response's speed: output tokens over the whole response time, and the wait for its first
- * chunk. Times in ms. Undefined when there is nothing to show. Not over streaming time alone: some
- * providers send hidden reasoning unstreamed, which would count its tokens against seconds of text.
- */
-export function speedLabel(model: string, outputTokens: number, startedMs: number, firstMs: number, endMs: number): string | undefined {
-  if (!(outputTokens > 0) || !(endMs > startedMs)) return undefined
-  const first = firstMs > startedMs && firstMs <= endMs ? firstMs : startedMs
-  const tps = Math.round(outputTokens / ((endMs - startedMs) / 1000))
-  return `${model} · ${tps} tok/s · ttft ${((first - startedMs) / 1000).toFixed(1)}s`
+function median(values: number[]): number {
+  values.sort((a, b) => a - b)
+  const mid = Math.floor(values.length / 2)
+  // A model enters the map with its first sample, so the middle always exists.
+  return values.length % 2 ? values[mid]! : (values[mid - 1]! + values[mid]!) / 2
+}
+
+function formatSpeed(tps: number, ttftMs: number): string {
+  return `${Math.round(tps)} tok/s · ttft ${(ttftMs / 1000).toFixed(1)}s`
+}
+
+const baseModel = (id: string) => id.replace(/\[[^\]]*\]$/, '')
+
+/** Keep unrounded readings in memory; only sort when the user opens /usage. */
+export class SessionSpeeds {
+  private readonly samples = new Map<string, { tps: number; ttftMs: number }[]>()
+
+  /** Return the status-line label. Include the whole request: hidden reasoning may not stream. */
+  record(model: string, outputTokens: number, startedMs: number, firstMs: number, endMs: number, agent = false): string | undefined {
+    if (!(outputTokens > 0) || !(endMs > startedMs)) return undefined
+    const ttftMs = firstMs > startedMs && firstMs <= endMs ? firstMs - startedMs : 0
+    const tps = outputTokens * 1000 / (endMs - startedMs)
+    const id = baseModel(model)
+    const readings = this.samples.get(id) ?? []
+    readings.push({ tps, ttftMs })
+    this.samples.set(id, readings)
+    return `${model}${agent ? ' (agent)' : ''} · ${formatSpeed(tps, ttftMs)}`
+  }
+
+  rows(): string[] {
+    const rows: string[] = []
+    for (const [model, readings] of this.samples) {
+      const speed = formatSpeed(median(readings.map(r => r.tps)), median(readings.map(r => r.ttftMs)))
+      const count = readings.length
+      rows.push(`  ${model} · ${speed} · ${count} response${count === 1 ? '' : 's'}`)
+    }
+    return rows
+  }
 }
 
 /** Whether two model ids name the same model, ignoring a context-size suffix such as [1m]. */
 export function sameModel(a: string, b: string): boolean {
-  const base = (id: string) => id.replace(/\[[^\]]*\]$/, '')
-  return !!a && !!b && base(a) === base(b)
+  return !!a && !!b && baseModel(a) === baseModel(b)
 }
 
 /** Subagents' readings after a new one for `model`: its earlier one replaced, three at most. */
