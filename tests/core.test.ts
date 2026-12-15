@@ -8,6 +8,8 @@ import {
   buildPicker,
   checkModel,
   checkerChain,
+  CLAUDE_CHECKER,
+  isCheckerModel,
   claudeLimitsFrom,
   managedEnv,
   modelsFrom,
@@ -89,12 +91,26 @@ on_limit = "default/id"
   assert.deepEqual(routeChain({ ...c, subscription: false, default_model: 'gpt/small' }, 'claude-opus-5-5'), ['gpt/small', 'other/x'])
 })
 
+test('with a subscription Claude checks first, then auto_mode_model, then its fallbacks', () => {
+  const c = config('auto_mode_model = "gpt/check"\nauto_mode_fallbacks = ["claude-sonnet-5-5", "local/check"]')
+  assert.deepEqual(checkerChain(c, 'claude-sonnet-5[1m]'), ['claude-sonnet-5[1m]', 'gpt/check', 'local/check'])
+  assert.deepEqual(checkerChain(config('auto_mode_fallbacks = ["local/check"]'), 'claude-sonnet-5'), ['claude-sonnet-5', 'local/check'])
+  assert.deepEqual(checkerChain(config(''), 'claude-sonnet-5'), ['claude-sonnet-5'])
+  assert.ok(isCheckerModel(CLAUDE_CHECKER, 'claude-sonnet-5[1m]'))
+  assert.ok(!isCheckerModel(CLAUDE_CHECKER, 'gpt/check'))
+  assert.ok(isCheckerModel('gpt/check', 'gpt/check'))
+  assert.ok(!isCheckerModel('gpt/check', 'claude-sonnet-5'))
+  assert.ok(!isCheckerModel('', undefined))
+  assert.deepEqual(managedEnv(c), {})
+})
+
 test('checker fallbacks are separate from chat and skip Claude without a subscription', () => {
   const c = config('auto_mode_model = "gpt/check"\nauto_mode_fallbacks = ["gpt/other", "claude-sonnet-5-5", "local/check"]')
   assert.deepEqual(checkerChain(c, c.auto_mode_model), ['gpt/check', 'claude-sonnet-5-5', 'local/check'])
   assert.deepEqual(checkerChain({ ...c, subscription: false }, c.auto_mode_model), ['gpt/check', 'local/check'])
   assert.deepEqual(routeChain(c, c.auto_mode_model), ['gpt/check'])
-  assert.throws(() => config('auto_mode_fallbacks = ["local/check"]'), ConfigError)
+  assert.throws(() => config('subscription = false\ndefault_model = "gpt/x"\nauto_mode_fallbacks = ["local/check"]'), ConfigError)
+  assert.throws(() => config('auto_mode_model = "claude-sonnet-5-5"'), ConfigError)
   assert.throws(() => config('auto_mode_model = "gpt/check"\nauto_mode_fallbacks = [42]'), ConfigError)
 })
 
@@ -276,10 +292,10 @@ test('settings: defaults, and the example file', async () => {
 
 test('auto mode: a temporary pause does not change login settings or the chat fallback', () => {
   const c = cfg({ on_limit: 'local/chat' })
-  assert.equal(checkModel(c, false), null)
-  assert.equal(checkModel(c, true), NO_CHECK_MODEL)
-  assert.equal(checkModel({ ...c, subscription: false }, false), NO_CHECK_MODEL)
-  assert.equal(checkModel({ ...c, auto_mode_model: 'local/check' }, true), 'local/check')
+  assert.equal(checkModel(c), CLAUDE_CHECKER)
+  assert.equal(checkModel({ ...c, auto_mode_model: 'local/check' }), CLAUDE_CHECKER)
+  assert.equal(checkModel({ ...c, subscription: false }), NO_CHECK_MODEL)
+  assert.equal(checkModel({ ...c, subscription: false, auto_mode_model: 'local/check' }), 'local/check')
   assert.equal(decide(c, 'claude-sonnet-5-5', true), 'local/chat')
   assert.equal(decide(c, 'claude-sonnet-5-5', true, true), NO_CHECK_MODEL)
   assert.equal(decide(c, 'local/check', true, true), 'local/check')
@@ -313,7 +329,8 @@ test('settings: refuses', () => {
 
 test('environment Claude Code needs', () => {
   assert.deepEqual(managedEnv(config('')), {})
-  assert.deepEqual(managedEnv(config('auto_mode_model = "gpt/x"')), { CLAUDE_CODE_AUTO_MODE_MODEL: 'gpt/x' })
+  assert.deepEqual(managedEnv(config('auto_mode_model = "gpt/x"')), {})
+  assert.equal(managedEnv(config('subscription = false\ndefault_model = "gpt/gpt-6"\nauto_mode_model = "gpt/x"')).CLAUDE_CODE_AUTO_MODE_MODEL, 'gpt/x')
   const env = managedEnv(config('subscription = false\ndefault_model = "gpt/gpt-6"'))
   assert.ok(env.ANTHROPIC_AUTH_TOKEN)
   assert.equal(env.CLAUDE_CODE_AUTO_MODE_SERVER, '0')

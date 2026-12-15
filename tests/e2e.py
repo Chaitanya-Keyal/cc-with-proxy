@@ -250,13 +250,14 @@ def main():
                   and len(a) == 1 and len(ids) >= 2 and ids[0] == ids[-1] == 'local/tool'
                   and set(ids[1:-1]) == ({checker} if checker else set()), f"exit={code}, routes={ids}")
             check("no check or invalid verdict blocks the action", results and results[-1].get("is_error")
-                  and (checker or "No active proxy safety checker" in results[-1]["content"]), out[:120])
+                  and (checker or "No active proxy safety checker" in str(results[-1]["content"])), out[:120])
             check("temporary limit keeps the login", "ANTHROPIC_AUTH_TOKEN" not in r.settings().get("env", {}))
         finally:
             r.stop()
 
-    # Classifier failover is independent of the chat chain. The backup's fake
-    # response is not a verdict, so Claude Code must still block the action.
+    # With a subscription the classifier starts on Claude; auto_mode_model and its fallbacks take
+    # over only while Claude is limited. The backup's fake response is not a verdict, so Claude Code
+    # must still block the action.
     for claude_limited in (False, True, "throttle"):
         r = Run('auto_mode_model = "limited/check"\nauto_mode_fallbacks = ["claude-sonnet-5-5", "backup/check"]\n'
                 '[fallbacks]\n"limited/*" = ["wrong/chat"]\n', limit=claude_limited)
@@ -267,22 +268,40 @@ def main():
             ids = [x['json']['model'] for x in p]
             results = [block for msg in p[-1]['json']['messages'] for block in msg.get('content', [])
                        if isinstance(block, dict) and block.get('tool_use_id') == 'toolu_test'] if p else []
-            check(f'checker tries Claude after the primary limit (Claude limited: {claude_limited})',
-                  ids[:2] == ['local/tool', 'limited/check'] and bool(a) and all(
-                      x['json']['model'] == 'claude-sonnet-5-5' and x['headers'].get('x-api-key') == 'test-anthropic-key' for x in a), ids)
-            check('checker reaches backup only if Claude is limited', ('backup/check' in ids) == bool(claude_limited)
+            check(f'checker starts on Claude (Claude limited: {claude_limited})',
+                  ids[:1] == ['local/tool'] and bool(a) and all(
+                      x['json']['model'].startswith('claude-') and x['headers'].get('x-api-key') == 'test-anthropic-key' for x in a), ids)
+            check('checker reaches the proxy only if Claude is limited',
+                  ('limited/check' in ids) == ('backup/check' in ids) == bool(claude_limited)
                   and 'wrong/chat' not in ids and ids[-1:] == ['local/tool'], ids)
-            check('invalid backup verdict does not approve tool use', results and results[-1].get('is_error'))
+            check('invalid verdict does not approve tool use', results and results[-1].get('is_error'))
             _, usage = r.claude('--model', 'local/tool', prompt='/usage')
-            expected = 'backup/check' if claude_limited else 'claude-sonnet-5-5'
+            shown = 'Auto mode fallback: Claude → backup/check' in usage
             check('/usage distinguishes checker fallback from chat',
-                  f'Auto mode fallback: limited/check → {expected}' in usage and 'Chat fallback:' not in usage,
-                  usage[:300])
+                  shown == bool(claude_limited) and 'Chat fallback:' not in usage, usage[:300])
             if claude_limited == "throttle":
                 check('a general 429 only cools down Claude as a checker', 'Claude checker limit reached' in usage
                       and 'Claude limit reached' not in usage, usage[:300])
         finally:
             r.stop()
+
+    # Without a subscription, auto_mode_model is Claude Code's checker, with its fallbacks after it,
+    # and nothing reaches Anthropic.
+    r = Run('subscription = false\ndefault_model = "local/tool"\nauto_mode_model = "limited/check"\n'
+            'auto_mode_fallbacks = ["claude-sonnet-5-5", "backup/check"]\n', login=False)
+    try:
+        r.claude(prompt="/usage", extra_env={"ANTHROPIC_AUTH_TOKEN": "ccp-no-subscription"})
+        r.claude('--permission-mode', 'auto', '--model', 'local/tool')
+        a, p = r.requests()
+        ids = [x['json']['model'] for x in p]
+        results = [block for msg in p[-1]['json']['messages'] for block in msg.get('content', [])
+                   if isinstance(block, dict) and block.get('tool_use_id') == 'toolu_test'] if p else []
+        check('no subscription: checker is auto_mode_model, then its proxy fallbacks', not a
+              and ids[:2] == ['local/tool', 'limited/check'] and 'backup/check' in ids
+              and ids[-1:] == ['local/tool'], f'anthropic={len(a)} proxy={ids}')
+        check('no subscription: invalid verdict does not approve tool use', results and results[-1].get('is_error'))
+    finally:
+        r.stop()
 
     # 7. Limit with on_limit = deny: Claude Code shows the limit; nothing goes to the proxy.
     code, out, a, p, _ = scenario("deny", "", "--model", "claude-sonnet-5-5", limit=True,

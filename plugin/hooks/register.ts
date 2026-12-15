@@ -16,6 +16,8 @@ import {
   buildPicker,
   checkModel,
   checkerChain,
+  CLAUDE_CHECKER,
+  isCheckerModel,
   claudeLimitsFrom,
   decide,
   errorResponse,
@@ -236,9 +238,9 @@ async function describeRoute($: EngineInterface, name: string, chain: string[], 
 
 async function routeNotices($: EngineInterface, cfg: Config, now: number, model?: string): Promise<string[]> {
   const chat = routeChain(cfg, model ?? await $.session.model())
-  const checker = cfg.auto_mode_model
-  const localChecker = checker && checker === await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL')
-  const checks = localChecker ? checkerChain(cfg, checker) : []
+  const checker = checkModel(cfg)
+  const local = cfg.subscription || checker === await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL')
+  const checks = local && checker !== NO_CHECK_MODEL ? checkerChain(cfg, checker) : []
   const routes = await Promise.all([
     describeRoute($, 'Chat', chat, now),
     describeRoute($, 'Auto mode', checks, now, true),
@@ -311,12 +313,17 @@ export const register: Register = (on, options) => {
   on('tool.judge', async ($, e, next) => {
     const cfg = await load($)
     if (!cfg) return st.loadError ? { decision: 'deny', reason: st.loadError } : next(e)
-    const checker = checkModel(cfg, (await pausedUntil($)) > Date.now() / 1000)
-    if (checker === NO_CHECK_MODEL || (checker && checker !== await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL'))) {
+    // With a subscription, Claude Code's own classifier checks on Claude; its requests fall
+    // back to auto_mode_model and auto_mode_fallbacks on a Claude limit.
+    const checker = checkModel(cfg)
+    if (checker === NO_CHECK_MODEL || (checker !== CLAUDE_CHECKER && checker !== await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL'))) {
       return { decision: 'deny', reason: 'No active proxy safety checker. Set auto_mode_model in config.toml and restart Claude Code, or use Manual mode.' }
     }
-    checkerInFlight = cfg.auto_mode_fallbacks.length && cfg.auto_mode_model === await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL')
-      ? cfg.auto_mode_model : ''
+    if (checker === CLAUDE_CHECKER && checkerChain(cfg, checker).length === 1
+      && (await pausedUntil($, 'Claude', true)) > Date.now() / 1000) {
+      return { decision: 'deny', reason: 'No active proxy safety checker while Claude is rate-limited. Set auto_mode_model in config.toml, or use Manual mode.' }
+    }
+    checkerInFlight = checker
     checksInFlight++
     try {
       return await next(e)
@@ -351,7 +358,7 @@ export const register: Register = (on, options) => {
     const judging = checksInFlight > 0 && body.stream !== true
     // The request-class header is redacted. Only extend the explicitly configured
     // checker request while Claude Code is judging; never redirect a chat stream.
-    const isChecker = judging && model === checkerInFlight && method === 'POST'
+    const isChecker = judging && isCheckerModel(checkerInFlight, model) && method === 'POST'
       && path.split('?')[0] === '/v1/messages' && body.stream !== true && !body.tools?.length
     const chain = isChecker ? checkerChain(cfg, model) : judging
       ? [decide(cfg, model, (await pausedUntil($)) > now(), true) ?? model]
