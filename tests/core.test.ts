@@ -27,6 +27,7 @@ import {
   proxyBody,
   proxyHeaders,
   proxyReset,
+  proxySessionModel,
   routeChain,
   until,
 } from '../plugin/hooks/core.ts'
@@ -74,6 +75,18 @@ test('no subscription', () => {
   assert.equal(decide(c, 'claude-haiku-5-5', false), 'gpt/gpt-6')
   assert.equal(decide(c, 'local/qwen3', false), 'local/qwen3')
   assert.equal(decide(c, undefined, false), null)
+})
+
+test('no subscription: a session on a Claude model moves to a proxy model', () => {
+  const c = cfg({ subscription: false, default_model: 'gpt/gpt-6' })
+  // the saved pick when it's a proxy model, else default_model
+  assert.equal(proxySessionModel(c, 'claude-opus-5-5', 'local/qwen3'), 'local/qwen3')
+  assert.equal(proxySessionModel(c, 'claude-opus-5-5', 'claude-opus-5-5'), 'gpt/gpt-6')
+  assert.equal(proxySessionModel(c, 'opus', undefined), 'gpt/gpt-6')
+  // already on a proxy model, nothing known, or a subscription: leave it
+  assert.equal(proxySessionModel(c, 'local/qwen3', 'gpt/gpt-6'), undefined)
+  assert.equal(proxySessionModel(c, undefined, 'gpt/gpt-6'), undefined)
+  assert.equal(proxySessionModel(cfg({ default_model: 'gpt/gpt-6' }), 'claude-opus-5-5', 'gpt/gpt-6'), undefined)
 })
 
 

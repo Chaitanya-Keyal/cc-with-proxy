@@ -77,6 +77,15 @@ export function provider(model: string): string {
   return model.includes('/') ? model.slice(0, model.indexOf('/') + 1) : 'Claude'
 }
 
+/**
+ * Without a subscription a session can't run on a Claude model: the proxy model to switch it to
+ * (the saved pick when it's a proxy model, else default_model), or undefined when it's fine as is.
+ */
+export function proxySessionModel(cfg: Config, current: string | undefined, saved: unknown): string | undefined {
+  if (cfg.subscription || !current || provider(current) !== 'Claude') return undefined
+  return typeof saved === 'string' && provider(saved) !== 'Claude' ? saved : cfg.default_model
+}
+
 /** Resolve only the starting model's rule. Never recursively expand a fallback's own rules. */
 export function routeChain(cfg: Config, model: string): string[] {
   const primary = decide(cfg, model, false) ?? model

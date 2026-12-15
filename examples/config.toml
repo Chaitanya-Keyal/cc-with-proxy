@@ -24,6 +24,8 @@ subscription = true
 
 # Without a subscription: the proxy model Claude Code uses wherever it would pick a Claude model
 # itself (its starting model, background tasks such as titles, subagents).
+# A session that starts, resumes or is switched onto a Claude model moves to your saved proxy model,
+# or this one.
 # default_model = "gpt/gpt-6"
 
 # Auto-mode safety checks. With a subscription, Claude checks first as usual; these proxy models

@@ -322,6 +322,10 @@ def main():
         check("no subscription: answered", code == 0 and "pong" in out, out[-300:])
         check("no subscription: default_model, nothing to Anthropic", not a and bool(p) and all(x["json"].get("model") == "local/qwen3" for x in p),
               f"anthropic={len(a)} proxy={[x['json'].get('model') for x in p]}")
+        # A -p run on a Claude model is answered by default_model and its output stays the reply alone:
+        # ccp moves only sessions with a screen off Claude models (Claude Code's own /model).
+        code, out = r.claude("--model", "claude-opus-5-5")
+        check("no subscription: -p on a Claude model prints only the reply", code == 0 and out.strip() == "pong", out[-300:])
         r.claude(prompt="/usage", extra_env={"CCP_UNINSTALL": "1"})
         check("no subscription: uninstall takes the env back", r.settings() == r.base, r.settings())
         no_login = {"ANTHROPIC_AUTH_TOKEN": "ccp-no-subscription"}
