@@ -31,6 +31,24 @@ From a local checkout, `./install.sh` adds this directory as a marketplace and i
 
 For ChatGPT usage, install and configure [codex-profiles](https://www.npmjs.com/package/codex-profiles) separately. The plugin runs `codex-profiles status --json` when you open `/usage`. It displays plan and limit information, not the account email. The plugin does not install packages.
 
+### Subagents on proxy models
+
+Subagents usually run on the main session's model, so with a proxy model selected, they generally use it too. Claude Code can't pick a proxy model for a single subagent call: the Agent tool's `model` option accepts only `sonnet`, `opus`, `haiku` and `fable`.
+
+To run a subagent on a specific proxy model, define it with that model. An agent's `model` field accepts any ID that `--model` accepts. For example, `~/.claude/agents/reviewer.md`:
+
+```markdown
+---
+name: reviewer
+description: Reviews changes on a second model. Use when asked for a second-model review.
+model: gpt/big
+tools: Read, Grep, Glob
+---
+Review the changes you are given and report problems, most severe first.
+```
+
+Ask Claude to use the `reviewer` subagent, or start a new session if it isn't listed yet. Its requests go through the proxy with the same changes as other proxy requests.
+
 ## Configure routing
 
 `~/.config/ccp/config.toml` is optional. See [the example](examples/config.toml) for the complete settings. Start a new session after editing it.
