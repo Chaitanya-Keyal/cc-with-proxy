@@ -450,10 +450,11 @@ export const register: Register = (on, options) => {
 
   // ------------------------------------------------------------ response speed (show_speed)
 
-  // Time each model response as it streams by, unchanged: its output tokens over its whole time,
-  // and the wait for its first chunk.
+  // Time each of the main conversation's model responses as it streams by, unchanged: its output
+  // tokens over its whole time, and the wait for its first chunk. Subagents' responses are left
+  // out, so the status line always shows the conversation you're in.
   on('turn.step', async function* ($, e, next) {
-    const cfg = await load($).catch(() => null)
+    const cfg = e.agentId ? null : await load($).catch(() => null)
     if (!cfg?.show_speed) return yield* next(e)
     const started = Date.now()
     let first = 0
