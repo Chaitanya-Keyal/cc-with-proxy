@@ -7,6 +7,7 @@
 //   - switches Claude requests to `on_limit` once Anthropic says the subscription limit is reached
 //   - answers /fast on proxy models (OpenAI's priority tier) and /usage (Claude, ChatGPT and proxy)
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
+import { atom, read, update } from 'claude-code'
 import {
   type ClaudeLimits,
   type Config,
@@ -16,6 +17,11 @@ import {
   buildPicker,
   checkModel,
   checkerChain,
+  sameModel,
+  SessionSpeeds,
+  withAgentSpeed,
+  CLAUDE_CHECKER,
+  isCheckerModel,
   claudeLimitsFrom,
   decide,
   errorResponse,
@@ -25,10 +31,8 @@ import {
   managedEnv,
   modelsFrom,
   parseConfig,
-  planRestriction,
   planSettings,
   provider,
-  proxyModelList,
   proxyBody,
   proxyHeaders,
   proxyReset,
@@ -42,7 +46,6 @@ const PAUSED_KEY = 'paused_until'
 const LIMITS_KEY = 'claude_limits'
 /** The environment ccp last put in settings.json, so it can take back what it no longer needs. */
 const ENV_KEY = 'settings_env'
-const MODELS_KEY = 'settings_available_models'
 const LOG_LINES = 300
 
 // Per load of the module (a reload starts over, which is fine: everything here is re-read).
@@ -57,6 +60,10 @@ const st = {
   proxyOnly: false,
   lines: [] as string[],
   routeLabel: undefined as string | undefined,
+  /** The main conversation's last measured model and turn (show_speed). */
+  speedModel: '',
+  speedTurn: '',
+  speeds: new SessionSpeeds(),
   routeTimer: undefined as ReturnType<EngineInterface['clock']['every']> | undefined,
 }
 
@@ -137,7 +144,6 @@ async function editSettings($: EngineInterface, change: (s: Record<string, any>)
  */
 async function syncSettings($: EngineInterface, cfg: Config): Promise<string> {
   let picker: ModelPicker | undefined
-  let models: [string, string][] | undefined
   let note: string
   try {
     const r = await $.http.fetch(cfg.proxy_url.replace(/\/+$/, '') + '/v1/models', {
@@ -146,7 +152,7 @@ async function syncSettings($: EngineInterface, cfg: Config): Promise<string> {
       redirect: 'manual',
     })
     if (!r.ok) throw new Error(`it answered ${r.status}`)
-    models = modelsFrom(r.text, !cfg.subscription && cfg.restrict_to_proxy_models)
+    const models = modelsFrom(r.text)
     picker = buildPicker(cfg, models)
     note = `${picker.options.length} ${picker.options.length === 1 ? 'model' : 'models'} in /model`
     for (const [id] of models) {
@@ -162,21 +168,11 @@ async function syncSettings($: EngineInterface, cfg: Config): Promise<string> {
     const env = managedEnv(cfg)
     const last = ((await $.store.get(ENV_KEY)) ?? {}) as Record<string, string>
     const previous = await $.store.get('settings_picker') as ModelPicker | undefined
-    const lastModels = await $.store.get(MODELS_KEY) as string[] | undefined
-    const wanted = proxyModelList(cfg, models, lastModels)
     let plan: ReturnType<typeof planSettings> | undefined
-    let restriction: ReturnType<typeof planRestriction> | undefined
     await editSettings($, s => {
       plan = planSettings(s, picker, env, last, previous)
-      restriction = planRestriction(plan.settings ?? s, wanted, lastModels)
-      return restriction.settings ?? plan.settings
+      return plan.settings
     })
-    if (restriction?.conflict) {
-      note += '; existing availableModels left unchanged'
-      $.ui.log('ccp: existing availableModels is not managed by ccp; leaving it unchanged')
-    }
-    if (restriction?.owned) await $.store.set(MODELS_KEY, restriction.owned)
-    else if (lastModels) await $.store.delete(MODELS_KEY)
     if (plan) {
       if (plan.ownedPicker) await $.store.set('settings_picker', plan.ownedPicker)
       else if (previous) await $.store.delete('settings_picker')
@@ -199,12 +195,7 @@ function refresh($: EngineInterface, cfg: Config): Promise<string> {
 async function removeFromSettings($: EngineInterface): Promise<string> {
   const last = ((await $.store.get(ENV_KEY)) ?? {}) as Record<string, string>
   const picker = await $.store.get('settings_picker') as ModelPicker | undefined
-  const lastModels = await $.store.get(MODELS_KEY) as string[] | undefined
-  const changed = await editSettings($, s => {
-    const cleaned = removeSettings(s, last, picker)
-    return planRestriction(cleaned ?? s, undefined, lastModels).settings ?? cleaned
-  })
-  await $.store.delete(MODELS_KEY)
+  const changed = await editSettings($, s => removeSettings(s, last, picker))
   await $.store.delete('settings_picker')
   await $.store.delete(ENV_KEY)
   return changed ? `Removed ccp's /model list and settings from ${st.settingsPath}` : `Nothing of ccp's in ${st.settingsPath}`
@@ -255,9 +246,9 @@ async function describeRoute($: EngineInterface, name: string, chain: string[], 
 
 async function routeNotices($: EngineInterface, cfg: Config, now: number, model?: string): Promise<string[]> {
   const chat = routeChain(cfg, model ?? await $.session.model())
-  const checker = cfg.auto_mode_model
-  const localChecker = checker && checker === await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL')
-  const checks = localChecker ? checkerChain(cfg, checker) : []
+  const checker = checkModel(cfg)
+  const local = cfg.subscription || checker === await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL')
+  const checks = local && checker !== NO_CHECK_MODEL ? checkerChain(cfg, checker) : []
   const routes = await Promise.all([
     describeRoute($, 'Chat', chat, now),
     describeRoute($, 'Auto mode', checks, now, true),
@@ -292,6 +283,11 @@ async function noteRoute($: EngineInterface, cfg: Config, model?: string): Promi
   st.routeLabel = label
   $.ui.status(label)
 }
+
+/** The main conversation's last response speed (show_speed), drawn dim on the status line. */
+const SPEED = atom({ plugin: 'ccp', key: 'speed' } as const, '')
+/** This turn's subagents on other models: each model's last response speed, drawn after it. */
+const AGENT_SPEEDS = atom({ plugin: 'ccp', key: 'agents' } as const, [] as string[])
 
 function parseRequestBody(raw: unknown) {
   try {
@@ -330,12 +326,17 @@ export const register: Register = (on, options) => {
   on('tool.judge', async ($, e, next) => {
     const cfg = await load($)
     if (!cfg) return st.loadError ? { decision: 'deny', reason: st.loadError } : next(e)
-    const checker = checkModel(cfg, (await pausedUntil($)) > Date.now() / 1000)
-    if (checker === NO_CHECK_MODEL || (checker && checker !== await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL'))) {
+    // With a subscription, Claude Code's own classifier checks on Claude; its requests fall
+    // back to auto_mode_model and auto_mode_fallbacks on a Claude limit.
+    const checker = checkModel(cfg)
+    if (checker === NO_CHECK_MODEL || (checker !== CLAUDE_CHECKER && checker !== await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL'))) {
       return { decision: 'deny', reason: 'No active proxy safety checker. Set auto_mode_model in config.toml and restart Claude Code, or use Manual mode.' }
     }
-    checkerInFlight = cfg.auto_mode_fallbacks.length && cfg.auto_mode_model === await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL')
-      ? cfg.auto_mode_model : ''
+    if (checker === CLAUDE_CHECKER && checkerChain(cfg, checker).length === 1
+      && (await pausedUntil($, 'Claude', true)) > Date.now() / 1000) {
+      return { decision: 'deny', reason: 'No active proxy safety checker while Claude is rate-limited. Set auto_mode_model in config.toml, or use Manual mode.' }
+    }
+    checkerInFlight = checker
     checksInFlight++
     try {
       return await next(e)
@@ -370,7 +371,7 @@ export const register: Register = (on, options) => {
     const judging = checksInFlight > 0 && body.stream !== true
     // The request-class header is redacted. Only extend the explicitly configured
     // checker request while Claude Code is judging; never redirect a chat stream.
-    const isChecker = judging && model === checkerInFlight && method === 'POST'
+    const isChecker = judging && isCheckerModel(checkerInFlight, model) && method === 'POST'
       && path.split('?')[0] === '/v1/messages' && body.stream !== true && !body.tools?.length
     const chain = isChecker ? checkerChain(cfg, model) : judging
       ? [decide(cfg, model, (await pausedUntil($)) > now(), true) ?? model]
@@ -453,6 +454,59 @@ export const register: Register = (on, options) => {
     const proxyOnly = st.proxyOnly || (isModelTraffic && await $.env.get('ANTHROPIC_AUTH_TOKEN') === NO_LOGIN_TOKEN)
     if (!proxyModel && !(isModelTraffic && (proxyOnly || st.loadError))) return next(e)
     return { value: errorResponse(502, `ccp's mod failed (${next.error?.kind ?? 'error'}), so this request wasn't sent; see claude --debug`) }
+  })
+
+  // ------------------------------------------------------------ response speed (show_speed)
+
+  // Time each model response as it streams by, unchanged: its output tokens over its whole time,
+  // and the wait for its first chunk. The main conversation's is shown first; a subagent's only
+  // when it runs on another model, until the next prompt's first response.
+  on('turn.step', async function* ($, e, next) {
+    const cfg = await load($).catch(() => null)
+    if (!cfg?.show_speed) return yield* next(e)
+    const started = Date.now()
+    let first = 0
+    const stream = next(e)
+    for await (const chunk of stream) {
+      if (!first && chunk.kind !== 'engine') first = Date.now()
+      yield chunk
+    }
+    const result = await stream.result
+    try {
+      const usage = result.usage
+      const model = usage?.model || e.model
+      const end = Date.now()
+      if (!usage) return result
+      const label = st.speeds.record(model, usage.output_tokens, started, first, end, !!e.agentId)
+      if (!label) return result
+      if (!e.agentId) {
+        if (e.turnId !== st.speedTurn) {
+          st.speedTurn = e.turnId
+          await update($, AGENT_SPEEDS, () => [])
+        }
+        st.speedModel = model
+        await update($, SPEED, () => label)
+        $.ui.log(`ccp speed: ${label}`, { to: 'debug' })
+      } else if (!sameModel(model, st.speedModel || (await $.session.model()) || '')) {
+        await update($, AGENT_SPEEDS, list => withAgentSpeed(list, model, label))
+        $.ui.log(`ccp speed: ${label}`, { to: 'debug' })
+      }
+    } catch {
+      // A speed reading is never worth failing the response over.
+    }
+    return result
+  })
+
+  // Draw it as one more dim row of the status line, or at the end of its last row where no row is
+  // to spare. Fallback notices stay in ccp's pinned status, where they stand out.
+  on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
+    const speed = [await read($, SPEED), ...(await read($, AGENT_SPEEDS))].filter(Boolean).join('  |  ')
+    const { text, maxRows } = e.props
+    if (!speed || maxRows < 1) return next(e)
+    const own = text ? text.replace(/\n+$/, '') : ''
+    const rows = own ? own.split('\n').length : 0
+    const drawn = !own ? speed : rows < maxRows ? `${own}\n${speed}` : `${own}  ·  ${speed}`
+    return next({ ...e, props: { ...e.props, text: drawn } })
   })
 
   // ------------------------------------------------------------ /fast
@@ -554,6 +608,9 @@ export const register: Register = (on, options) => {
     } catch {}
     if (!chatgpt.length && !codex) chatgpt = ['ChatGPT plan', '  install codex-profiles (npm i -g codex-profiles) to see its limits here']
     if (chatgpt.length) out.push('', ...chatgpt)
+
+    const speeds = st.speeds.rows()
+    if (speeds.length) out.push('', 'Session speed (medians)', ...speeds)
 
     out.push('', 'Proxy')
     out.push(`  ${cfg.proxy_url} · ${proxy}`)

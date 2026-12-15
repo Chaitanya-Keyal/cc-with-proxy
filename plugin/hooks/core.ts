@@ -16,7 +16,6 @@ export type Picker = {
 export type Config = {
   proxy_url: string
   subscription: boolean
-  restrict_to_proxy_models: boolean
   default_model: string
   auto_mode_model: string
   auto_mode_fallbacks: string[]
@@ -26,6 +25,8 @@ export type Config = {
   max_tools: Record<string, number>
   keep_mcp: string[]
   fast: string[]
+  /** Add each model response's tokens per second and time to first token (ttft) to the status line. */
+  show_speed: boolean
   picker: Picker
   /** Where ccp keeps its files (fast-mode markers, request logs): ~/.cache/ccp. */
   state_dir: string
@@ -39,10 +40,23 @@ export function glob(pattern: string, s: string): boolean {
   return pattern.endsWith('*') ? s.startsWith(pattern.slice(0, -1)) : pattern === s
 }
 
-/** With no usable plan, only an explicitly selected proxy may handle auto-mode checks. */
-export function checkModel(cfg: Config, paused: boolean): string | null {
-  if (cfg.subscription && !paused) return null
+/** Stands for whichever Claude model Claude Code's own classifier picks. */
+export const CLAUDE_CHECKER = 'Claude'
+
+/**
+ * The first auto-mode checker. With a subscription, Claude Code's own classifier on Claude
+ * (backed by `auto_mode_model` and its fallbacks during a limit); without one, only an
+ * explicitly selected proxy.
+ */
+export function checkModel(cfg: Config): string {
+  if (cfg.subscription) return CLAUDE_CHECKER
   return cfg.auto_mode_model.includes('/') ? cfg.auto_mode_model : NO_CHECK_MODEL
+}
+
+/** Whether a request made while judging is the classifier's call to `checker`. */
+export function isCheckerModel(checker: string, model: string | undefined): model is string {
+  if (!checker || !model) return false
+  return checker === CLAUDE_CHECKER ? provider(model) === 'Claude' : model === checker
 }
 
 /** Where a request goes: `null` for Anthropic, else the proxy model id. */
@@ -83,10 +97,14 @@ export function routeChain(cfg: Config, model: string): string[] {
   return chain
 }
 
-/** Independent checker chain; never re-use a chat route or an unavailable subscription. */
+/**
+ * Independent checker chain; never re-use a chat route or an unavailable subscription.
+ * A Claude first checker is backed by `auto_mode_model`, then `auto_mode_fallbacks`.
+ */
 export function checkerChain(cfg: Config, primary: string): string[] {
   const seen = new Set<string>()
-  return [primary, ...cfg.auto_mode_fallbacks].filter(id => {
+  return [primary, cfg.auto_mode_model, ...cfg.auto_mode_fallbacks].filter(id => {
+    if (!id || id === NO_CHECK_MODEL) return false
     const pool = provider(id)
     if ((!cfg.subscription && pool === 'Claude') || seen.has(pool)) return false
     seen.add(pool)
@@ -268,15 +286,65 @@ export function claudeLimitsFrom(headers: Record<string, string>, now: number): 
   return five_hour || seven_day ? { at: now, five_hour, seven_day } : null
 }
 
+// ---------------------------------------------------------------- response speed
+
+function median(values: number[]): number {
+  values.sort((a, b) => a - b)
+  const mid = Math.floor(values.length / 2)
+  // A model enters the map with its first sample, so the middle always exists.
+  return values.length % 2 ? values[mid]! : (values[mid - 1]! + values[mid]!) / 2
+}
+
+function formatSpeed(tps: number, ttftMs: number): string {
+  return `${Math.round(tps)} tok/s · ttft ${(ttftMs / 1000).toFixed(1)}s`
+}
+
+const baseModel = (id: string) => id.replace(/\[[^\]]*\]$/, '')
+
+/** Keep unrounded readings in memory; only sort when the user opens /usage. */
+export class SessionSpeeds {
+  private readonly samples = new Map<string, { tps: number; ttftMs: number }[]>()
+
+  /** Return the status-line label. Include the whole request: hidden reasoning may not stream. */
+  record(model: string, outputTokens: number, startedMs: number, firstMs: number, endMs: number, agent = false): string | undefined {
+    if (!(outputTokens > 0) || !(endMs > startedMs)) return undefined
+    const ttftMs = firstMs > startedMs && firstMs <= endMs ? firstMs - startedMs : 0
+    const tps = outputTokens * 1000 / (endMs - startedMs)
+    const id = baseModel(model)
+    const readings = this.samples.get(id) ?? []
+    readings.push({ tps, ttftMs })
+    this.samples.set(id, readings)
+    return `${model}${agent ? ' (agent)' : ''} · ${formatSpeed(tps, ttftMs)}`
+  }
+
+  rows(): string[] {
+    const rows: string[] = []
+    for (const [model, readings] of this.samples) {
+      const speed = formatSpeed(median(readings.map(r => r.tps)), median(readings.map(r => r.ttftMs)))
+      const count = readings.length
+      rows.push(`  ${model} · ${speed} · ${count} response${count === 1 ? '' : 's'}`)
+    }
+    return rows
+  }
+}
+
+/** Whether two model ids name the same model, ignoring a context-size suffix such as [1m]. */
+export function sameModel(a: string, b: string): boolean {
+  return !!a && !!b && baseModel(a) === baseModel(b)
+}
+
+/** Subagents' readings after a new one for `model`: its earlier one replaced, three at most. */
+export function withAgentSpeed(list: readonly string[], model: string, label: string): string[] {
+  const tag = `${model} (agent) · `
+  return [...list.filter(l => !l.startsWith(tag)), label].slice(-3)
+}
+
 // ---------------------------------------------------------------- settings (config.toml)
 
 export class ConfigError extends Error {}
 
-const isProxy = (id: string) => /^[^/\s*]+\/[^\s*]+$/.test(id) && id !== NO_CHECK_MODEL
-
 const DEFAULTS = {
   subscription: true,
-  restrict_to_proxy_models: false,
   default_model: '',
   auto_mode_model: '',
   auto_mode_fallbacks: [] as string[],
@@ -286,6 +354,7 @@ const DEFAULTS = {
   max_tools: {} as Record<string, number>,
   keep_mcp: [] as string[],
   fast: [] as string[],
+  show_speed: false,
   picker: {} as Record<string, unknown>,
 }
 const PICKER_DEFAULTS: Picker = { sources: [], tiers: [], default_behaves_as: 'claude-sonnet-5-5', extra: [], hide: [] }
@@ -315,6 +384,7 @@ export function parseConfig(raw: Record<string, unknown>, proxyUrl: string, stat
     }
   }
   const cfg = { ...out, picker, proxy_url: proxyUrl.replace(/\/+$/, ''), state_dir: stateDir } as Config
+  const isProxy = (id: string) => /^[^/\s*]+\/[^\s*]+$/.test(id) && id !== NO_CHECK_MODEL
   if (cfg.on_limit && !['deny', 'api-key'].includes(cfg.on_limit) && !isProxy(cfg.on_limit)) {
     throw new ConfigError('on_limit should be deny, api-key or a proxy model id')
   }
@@ -328,18 +398,17 @@ export function parseConfig(raw: Record<string, unknown>, proxyUrl: string, stat
   if (!cfg.subscription && !cfg.default_model.includes('/')) {
     throw new ConfigError('without a subscription, set default_model to a proxy model id (e.g. gpt/gpt-6)')
   }
-  if (cfg.auto_mode_fallbacks.length && !isProxy(cfg.auto_mode_model)) {
-    throw new ConfigError('auto_mode_fallbacks requires auto_mode_model to name a proxy model')
+  if (!cfg.subscription && cfg.auto_mode_fallbacks.length && !isProxy(cfg.auto_mode_model)) {
+    throw new ConfigError('without a subscription, auto_mode_fallbacks requires auto_mode_model to name a proxy model')
+  }
+  if (cfg.subscription && cfg.auto_mode_model && !isProxy(cfg.auto_mode_model)) {
+    throw new ConfigError('with a subscription, Claude already checks first: auto_mode_model must be a proxy model id')
   }
   if (cfg.auto_mode_fallbacks.some(id => typeof id !== 'string' || !(isProxy(id) || /^claude-[\w.-]+$/.test(id)))) {
     throw new ConfigError('auto_mode_fallbacks needs a list of proxy or claude- model ids')
   }
   if (!cfg.subscription && cfg.auto_mode_model && !cfg.auto_mode_model.includes('/')) {
     throw new ConfigError('without a subscription, auto_mode_model must be a proxy model id')
-  }
-  if (!cfg.subscription && cfg.restrict_to_proxy_models &&
-      (!isProxy(cfg.default_model) || (cfg.auto_mode_model && !isProxy(cfg.auto_mode_model)))) {
-    throw new ConfigError('restrict_to_proxy_models requires valid proxy ids for the default and any checker')
   }
   if ([...cfg.fast, ...cfg.keep_mcp, ...picker.hide].some(v => typeof v !== 'string')) {
     throw new ConfigError('fast, keep_mcp and picker.hide must contain only strings')
@@ -363,8 +432,9 @@ export function managedEnv(cfg: Config): Record<string, string> {
     env.CLAUDE_CODE_AUTO_MODE_SERVER = '0' // Anthropic's server-side review needs a Claude login
     env.ANTHROPIC_DEFAULT_MODEL = cfg.default_model
   }
-  const check = cfg.auto_mode_model || (cfg.subscription ? '' : NO_CHECK_MODEL)
-  if (check) env.CLAUDE_CODE_AUTO_MODE_MODEL = check
+  // With a subscription Claude Code keeps its own Claude classifier; the plugin moves those
+  // requests to auto_mode_model and its fallbacks only while Claude is rate-limited.
+  if (!cfg.subscription) env.CLAUDE_CODE_AUTO_MODE_MODEL = cfg.auto_mode_model || NO_CHECK_MODEL
   return env
 }
 
@@ -405,48 +475,15 @@ export function buildPicker(cfg: Config, models: [string, string][]): ModelPicke
 }
 
 /** The proxy's /v1/models answer as [id, display name]; throws when it isn't a model list. */
-export function modelsFrom(text: string, requireComplete = false): [string, string][] {
-  const response = JSON.parse(text)
-  const data = response?.data
+export function modelsFrom(text: string): [string, string][] {
+  const data = JSON.parse(text)?.data
   if (!Array.isArray(data)) throw new Error("the proxy's answer has no model list")
-  if (requireComplete && (response.has_more || response.next_page_token ||
-      data.some(m => !m || typeof m.id !== 'string' || !m.id.trim() || (m.id.includes('/') && !isProxy(m.id))) ||
-      !data.some(m => isProxy(m.id)))) {
-    throw new Error('empty or incomplete proxy model list')
-  }
   return data
     .filter((m: any) => m && typeof m.id === 'string')
     .map((m: any) => [m.id, typeof m.display_name === 'string' && m.display_name ? m.display_name : m.id])
 }
 
 type Settings = Record<string, any>
-
-/** Picker visibility isn't permission: hidden models can still be used by agents and checkers.
- * On a failed refresh keep the last catalog, including any newly configured checker. */
-export function proxyModelList(cfg: Config, models?: [string, string][], previous?: string[]): string[] | undefined {
-  if (cfg.subscription || !cfg.restrict_to_proxy_models) return
-  const ids = models?.map(([id]) => id).filter(isProxy)
-  const catalog = ids?.length ? ids : previous
-  if (!catalog?.length) return
-  return [...new Set([
-    ...catalog, ...cfg.picker.extra.map(row => row.model),
-    cfg.default_model, cfg.auto_mode_model, ...cfg.auto_mode_fallbacks,
-  ].filter(isProxy))].sort()
-}
-
-/** Only change or remove the exact list we last wrote. Even an identical pre-existing list is the user's. */
-export function planRestriction(s: Settings, wanted?: string[], previous?: string[]) {
-  if (Object.hasOwn(s, 'availableModels') && (!previous || JSON.stringify(s.availableModels) !== JSON.stringify(previous))) {
-    return { settings: null, owned: undefined, conflict: !!wanted }
-  }
-  if (JSON.stringify(s.availableModels) === JSON.stringify(wanted)) {
-    return { settings: null, owned: wanted, conflict: false }
-  }
-  const settings = { ...s }
-  if (wanted) settings.availableModels = wanted
-  else delete settings.availableModels
-  return { settings, owned: wanted, conflict: false }
-}
 
 // Claude Code can reorder object keys on save. Only the order of the rows matters.
 function pickerJSON(value: unknown): string | undefined {

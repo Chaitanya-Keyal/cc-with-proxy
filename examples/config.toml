@@ -26,20 +26,17 @@ subscription = true
 # itself (its starting model, background tasks such as titles, subagents).
 # default_model = "gpt/gpt-6"
 
-# Without a subscription: restrict Claude Code's model selection (availableModels in settings.json)
-# to the proxy's current models, picker.extra, default_model and configured checker models. This
-# also reconciles resumed sessions that saved a Claude model: Claude Code switches to the available
-# default (or your saved proxy preference) and says so. Hidden models remain available.
-# An existing availableModels you manage yourself is left untouched. Disabled by default.
-# restrict_to_proxy_models = true
+# Auto-mode safety checks. With a subscription, Claude checks first as usual; these proxy models
+# take over only while Claude is rate-limited, in order. Without one, auto_mode_model is the
+# checker, and actions needing a check are denied if it is unset. The chat fallback is never a
+# checker. Checkers receive tool inputs and conversation context.
+# auto_mode_model = "gpt/checker"
+# auto_mode_fallbacks = ["local/checker"]
 
-# Optional proxy model for Claude Code's local auto-mode checks. This applies even when you have
-# quota. If the subscription is absent or rate limited, actions requiring classification are denied
-# unless this checker is active. The chat fallback never serves as an implicit checker.
-# auto_mode_model = "gpt/gpt-6"
-# Optional, rate limits only: skip cooled-down checkers and try backups in order.
-# Claude is skipped if subscription = false. Backups also receive tool inputs and context.
-# auto_mode_fallbacks = ["claude-sonnet-5-5", "local/checker"]
+# Add each model response's speed to the status line: output tokens per second over the whole
+# response, and the time to its first token (ttft). Output tokens include hidden thinking. Off by default.
+# /usage also shows per-model session medians and counts, including subagent responses.
+# show_speed = true
 
 # Models that /fast speeds up while one of them is the session's model. In a session where it's on,
 # they go out with speed = "fast", which CLIProxyAPI passes to OpenAI as the priority tier (Codex's

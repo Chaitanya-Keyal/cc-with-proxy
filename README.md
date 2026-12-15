@@ -26,10 +26,28 @@ From a local checkout, `./install.sh` adds this directory as a marketplace and i
 |---|---|
 | `/model` | Claude models stay first. Proxy models follow, grouped by source. Enter saves a default; `s` switches for the session. |
 | `/fast` | On Claude, the built-in command. On a proxy model, toggles priority service for models listed in `fast`. The hint follows the selected model. |
-| `/usage` | Claude five-hour and weekly usage, optional ChatGPT limits, proxy status and fast mode. Claude Code's own usage tab is under `/status`. |
+| `/usage` | Claude five-hour and weekly usage, optional ChatGPT limits, proxy status, fast mode and per-model medians when `show_speed` is on. Claude Code's own usage tab is under `/status`. |
 | `claude -p 'hi' --model local/qwen3` | Run a proxy model from the shell. Append `:fast` to a supported ID to request priority service once. |
 
 For ChatGPT usage, install and configure [codex-profiles](https://www.npmjs.com/package/codex-profiles) separately. The plugin runs `codex-profiles status --json` when you open `/usage`. It displays plan and limit information, not the account email. The plugin does not install packages.
+
+### Subagents on proxy models
+
+Subagents usually run on the main session's model, so with a proxy model selected, they generally use it too. Claude Code can't pick a proxy model for a single subagent call: the Agent tool's `model` option accepts only `sonnet`, `opus`, `haiku` and `fable`.
+
+To run a subagent on a specific proxy model, define it with that model. An agent's `model` field accepts any ID that `--model` accepts. For example, `~/.claude/agents/reviewer.md`:
+
+```markdown
+---
+name: reviewer
+description: Reviews changes on a second model. Use when asked for a second-model review.
+model: gpt/big
+tools: Read, Grep, Glob
+---
+Review the changes you are given and report problems, most severe first.
+```
+
+Ask Claude to use the `reviewer` subagent, or start a new session if it isn't listed yet. Its requests go through the proxy with the same changes as other proxy requests.
 
 ## Configure routing
 
@@ -44,7 +62,8 @@ keep_mcp = ["docs"]
 
 - **Claude:** unprefixed models go to Claude Code's normal destination. `on_limit = "deny"` leaves a subscription limit intact. Set it to a proxy ID to retry the affected request there immediately and use that model until reset. `"api-key"` uses the same model under `api_prefix` and can incur API charges. A fallback sends the conversation to the proxy.
 - **Proxy:** ccp removes Claude credentials, account metadata and Anthropic-specific safety-review fields, adds the proxy key and preserves the session ID for prompt caching. Deferred tools become available when referenced. Tool limits favor built-ins, previously used tools and then `keep_mcp` servers.
-- **Auto mode:** when the subscription is limited or absent, actions requiring a classifier are denied unless `auto_mode_model` names an active proxy checker. The chat fallback is not a checker. Set `auto_mode_model` only to a model you trust with tool decisions and conversation context. This setting selects Claude Code's local checker even outside a limit; a temporary limit does not change your login. Claude Code decides the verdict. Use Manual mode if checks are unavailable.
+- **Auto mode:** with a subscription, Claude Code's own classifier checks actions on Claude as usual. While Claude is rate-limited, the plugin sends those checks to `auto_mode_model`, then `auto_mode_fallbacks`; without a backup they fail and Claude Code denies the action. Without a subscription, `auto_mode_model` is the checker and actions needing a check are denied if it is unset. The chat fallback is never a checker. Set these only to models you trust with tool decisions and conversation context. Claude Code decides the verdict. Use Manual mode if checks are unavailable.
+- **Speed:** `show_speed = true` adds each model response's speed to the status line, dim: output tokens per second over the whole response, and the time to its first token (ttft), for Claude and proxy models alike. Output tokens include hidden thinking. A subagent on another model gets its own reading, marked `(agent)`, until the next prompt. `/usage` shows median tok/s, median ttft and response count for each model, including subagent responses. Readings stay in memory and start over on restart or plugin reload.
 - **Picker:** `picker.sources`, `picker.tiers`, `picker.hide` and `picker.extra` control ordering, labels, model behavior and visibility. Unprefixed proxy IDs are skipped. Claude Code can hide IDs containing `claude-fable` on plans without Fable; give them a different alias on the proxy.
 
 For [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI), set a prefix on each upstream and enable `routing.force-model-prefix`. `display_name` supplies the picker label. `speed: "fast"` requests OpenAI's priority tier, which can consume your plan faster.
@@ -72,10 +91,10 @@ Set `auto_mode_fallbacks` alongside `auto_mode_model`, before any TOML tables:
 
 ```toml
 auto_mode_model = "gpt/checker"
-auto_mode_fallbacks = ["claude-sonnet-5-5", "local/checker"]
+auto_mode_fallbacks = ["local/checker"]
 ```
 
-For Claude Code's local safety checks, the plugin skips providers in cooldown and tries the next checker on a rate-limit response. A Claude throttle that doesn't exhaust the subscription pauses only the checker, not chat. Claude is skipped without a subscription. This list never applies to chat, and an invalid verdict does not trigger another attempt. Claude Code still decides whether to allow the action. Every listed checker may receive tool inputs and conversation context.
+With a subscription, checks run on Claude first, then `gpt/checker`, then `local/checker`. Without one, they start at `auto_mode_model` and Claude entries are skipped. The plugin skips providers in cooldown and tries the next checker on a rate-limit response. A Claude throttle that doesn't exhaust the subscription pauses only the checker, not chat. Each prefix is one quota pool, so a second model from a pool already in the chain is skipped. This list never applies to chat, and an invalid verdict does not trigger another attempt. Claude Code still decides whether to allow the action. Every listed checker may receive tool inputs and conversation context.
 
 ## Without a Claude subscription
 
@@ -88,8 +107,6 @@ default_model = "local/qwen3"
 ```
 
 If the first launch asks for a login, run `ANTHROPIC_AUTH_TOKEN=ccp-no-subscription claude -p /usage` once after configuring the plugin. This is a placeholder, not a credential. Restart `claude` to apply the plugin's startup settings. Only proxy rows appear; requests for built-in models, including background tasks, use `default_model`. If the routing config is invalid or proxy credentials are missing, model requests in no-subscription mode fail locally.
-
-Set `restrict_to_proxy_models = true` to also restrict model selection to the proxy's current models, `picker.extra`, `default_model` and configured checker models (`availableModels` in settings.json). Resuming a conversation that saved a Claude model then also switches the session to the available model — usually `default_model`, or a saved proxy preference — and Claude Code shows its own notice. Hidden models stay usable, an `availableModels` list you manage yourself is never overwritten, and the setting is off by default. Background requests that name a Claude model or another ID outside the list are no longer redirected by ccp, so include anything your workflows need.
 
 Claude Code has announced the end of its built-in local safety checker by February 16, 2027. Actions that need a check may then require a person or be refused.
 

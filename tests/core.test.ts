@@ -8,13 +8,16 @@ import {
   buildPicker,
   checkModel,
   checkerChain,
+  sameModel,
+  SessionSpeeds,
+  withAgentSpeed,
+  CLAUDE_CHECKER,
+  isCheckerModel,
   claudeLimitsFrom,
   managedEnv,
   modelsFrom,
   parseConfig,
-  planRestriction,
   planSettings,
-  proxyModelList,
   removeSettings,
   updateSettings,
   decide,
@@ -32,7 +35,6 @@ import { TomlError, parseToml } from '../plugin/hooks/toml.ts'
 const base: Config = {
   proxy_url: 'http://proxy',
   subscription: true,
-  restrict_to_proxy_models: false,
   default_model: '',
   on_limit: 'deny',
   fallbacks: {},
@@ -42,6 +44,7 @@ const base: Config = {
   max_tools: {},
   keep_mcp: [],
   fast: [],
+  show_speed: false,
   picker: { sources: [], tiers: [], default_behaves_as: 'claude-sonnet-5-5', extra: [], hide: [] },
   state_dir: '/tmp',
 }
@@ -92,12 +95,26 @@ on_limit = "default/id"
   assert.deepEqual(routeChain({ ...c, subscription: false, default_model: 'gpt/small' }, 'claude-opus-5-5'), ['gpt/small', 'other/x'])
 })
 
+test('with a subscription Claude checks first, then auto_mode_model, then its fallbacks', () => {
+  const c = config('auto_mode_model = "gpt/check"\nauto_mode_fallbacks = ["claude-sonnet-5-5", "local/check"]')
+  assert.deepEqual(checkerChain(c, 'claude-sonnet-5[1m]'), ['claude-sonnet-5[1m]', 'gpt/check', 'local/check'])
+  assert.deepEqual(checkerChain(config('auto_mode_fallbacks = ["local/check"]'), 'claude-sonnet-5'), ['claude-sonnet-5', 'local/check'])
+  assert.deepEqual(checkerChain(config(''), 'claude-sonnet-5'), ['claude-sonnet-5'])
+  assert.ok(isCheckerModel(CLAUDE_CHECKER, 'claude-sonnet-5[1m]'))
+  assert.ok(!isCheckerModel(CLAUDE_CHECKER, 'gpt/check'))
+  assert.ok(isCheckerModel('gpt/check', 'gpt/check'))
+  assert.ok(!isCheckerModel('gpt/check', 'claude-sonnet-5'))
+  assert.ok(!isCheckerModel('', undefined))
+  assert.deepEqual(managedEnv(c), {})
+})
+
 test('checker fallbacks are separate from chat and skip Claude without a subscription', () => {
   const c = config('auto_mode_model = "gpt/check"\nauto_mode_fallbacks = ["gpt/other", "claude-sonnet-5-5", "local/check"]')
   assert.deepEqual(checkerChain(c, c.auto_mode_model), ['gpt/check', 'claude-sonnet-5-5', 'local/check'])
   assert.deepEqual(checkerChain({ ...c, subscription: false }, c.auto_mode_model), ['gpt/check', 'local/check'])
   assert.deepEqual(routeChain(c, c.auto_mode_model), ['gpt/check'])
-  assert.throws(() => config('auto_mode_fallbacks = ["local/check"]'), ConfigError)
+  assert.throws(() => config('subscription = false\ndefault_model = "gpt/x"\nauto_mode_fallbacks = ["local/check"]'), ConfigError)
+  assert.throws(() => config('auto_mode_model = "claude-sonnet-5-5"'), ConfigError)
   assert.throws(() => config('auto_mode_model = "gpt/check"\nauto_mode_fallbacks = [42]'), ConfigError)
 })
 
@@ -279,10 +296,10 @@ test('settings: defaults, and the example file', async () => {
 
 test('auto mode: a temporary pause does not change login settings or the chat fallback', () => {
   const c = cfg({ on_limit: 'local/chat' })
-  assert.equal(checkModel(c, false), null)
-  assert.equal(checkModel(c, true), NO_CHECK_MODEL)
-  assert.equal(checkModel({ ...c, subscription: false }, false), NO_CHECK_MODEL)
-  assert.equal(checkModel({ ...c, auto_mode_model: 'local/check' }, true), 'local/check')
+  assert.equal(checkModel(c), CLAUDE_CHECKER)
+  assert.equal(checkModel({ ...c, auto_mode_model: 'local/check' }), CLAUDE_CHECKER)
+  assert.equal(checkModel({ ...c, subscription: false }), NO_CHECK_MODEL)
+  assert.equal(checkModel({ ...c, subscription: false, auto_mode_model: 'local/check' }), 'local/check')
   assert.equal(decide(c, 'claude-sonnet-5-5', true), 'local/chat')
   assert.equal(decide(c, 'claude-sonnet-5-5', true, true), NO_CHECK_MODEL)
   assert.equal(decide(c, 'local/check', true, true), 'local/check')
@@ -316,7 +333,8 @@ test('settings: refuses', () => {
 
 test('environment Claude Code needs', () => {
   assert.deepEqual(managedEnv(config('')), {})
-  assert.deepEqual(managedEnv(config('auto_mode_model = "gpt/x"')), { CLAUDE_CODE_AUTO_MODE_MODEL: 'gpt/x' })
+  assert.deepEqual(managedEnv(config('auto_mode_model = "gpt/x"')), {})
+  assert.equal(managedEnv(config('subscription = false\ndefault_model = "gpt/gpt-6"\nauto_mode_model = "gpt/x"')).CLAUDE_CODE_AUTO_MODE_MODEL, 'gpt/x')
   const env = managedEnv(config('subscription = false\ndefault_model = "gpt/gpt-6"'))
   assert.ok(env.ANTHROPIC_AUTH_TOKEN)
   assert.equal(env.CLAUDE_CODE_AUTO_MODE_SERVER, '0')
@@ -402,69 +420,45 @@ test('settings sync claims only settings it actually manages', () => {
   assert.deepEqual(unchanged.ownedEnv, myEnv)
 })
 
-test('proxy-only model restriction: opt-in config', () => {
-  const off = config('subscription = false\ndefault_model = "gpt/a"')
-  assert.equal(off.restrict_to_proxy_models, false)
-  assert.equal(proxyModelList(off, [['gpt/a', 'A']]), undefined)
-  const on = config('subscription = false\ndefault_model = "gpt/a"\nrestrict_to_proxy_models = true\n'
-    + 'auto_mode_model = "gpt/check"\nauto_mode_fallbacks = ["local/checker", "claude-sonnet-5-5"]\n')
-  assert.equal(on.restrict_to_proxy_models, true)
-  // restricted mode needs a valid proxy default and checker
-  assert.throws(() => config('subscription = false\ndefault_model = "not-prefixed"\nrestrict_to_proxy_models = true'), ConfigError)
-  assert.throws(() => config('subscription = false\ndefault_model = "gpt/"\nrestrict_to_proxy_models = true'), ConfigError)
-  assert.throws(() => config('subscription = false\ndefault_model = "gpt/a"\nrestrict_to_proxy_models = "yes"'), ConfigError)
-  // the list only applies to proxy-only mode
-  assert.equal(proxyModelList({ ...on, subscription: true }, [['gpt/a', 'A']]), undefined)
+test('response speed', () => {
+  const speeds = new SessionSpeeds()
+  // 350 tokens in 3.5 s, the first after 1.5 s (hidden reasoning counts against the whole time).
+  assert.equal(speeds.record('gpt/x', 350, 1000, 2500, 4500), 'gpt/x · 100 tok/s · ttft 1.5s')
+  assert.equal(speeds.record('gpt/x', 50, 0, 990, 1000), 'gpt/x · 50 tok/s · ttft 1.0s')
+  // No first chunk seen: timed from the start.
+  assert.equal(speeds.record('gpt/x', 30, 0, 0, 3000), 'gpt/x · 10 tok/s · ttft 0.0s')
+  assert.equal(speeds.record('gpt/x', 0, 0, 10, 1000), undefined)
+  assert.equal(speeds.record('gpt/x', 10, 1000, 1000, 1000), undefined)
+  assert.equal(config('').show_speed, false)
+  assert.equal(config('show_speed = true').show_speed, true)
+  assert.throws(() => config('show_speed = "yes"'), ConfigError)
 })
 
-test('proxy-only model list includes hidden and extra models and the checker', () => {
-  const c = cfg({
-    subscription: false, restrict_to_proxy_models: true, default_model: 'gpt/a', auto_mode_model: 'gpt/check',
-    auto_mode_fallbacks: ['local/checker', 'claude-sonnet-5-5'],
-    picker: { ...base.picker, extra: [{ model: 'local/extra', label: 'Extra' }], hide: ['gpt/*'] },
-  })
-  const catalog: [string, string][] = [['gpt/a', 'A'], ['gpt/b', 'B'], ['local/extra', 'Extra'], ['unprefixed', 'U']]
-  assert.deepEqual(proxyModelList(c, catalog), ['gpt/a', 'gpt/b', 'gpt/check', 'local/checker', 'local/extra'])
-  // proxy unavailable, last list known: keep it and add a newly configured checker
-  assert.deepEqual(proxyModelList({ ...c, default_model: 'gpt/new' }, undefined, ['gpt/a', 'local/extra']),
-    ['gpt/a', 'gpt/check', 'gpt/new', 'local/checker', 'local/extra'])
-  // no catalog and nothing remembered: leave the setting untouched
-  assert.equal(proxyModelList(c, []), undefined)
-  assert.equal(proxyModelList(c, [], undefined), undefined)
+test('/usage shows per-model session medians including agents, without rounding samples first', () => {
+  const speeds = new SessionSpeeds()
+  speeds.record('empty', 0, 0, 5, 500)
+  assert.deepEqual(speeds.rows(), [])
+  speeds.record('local/a[1m]', 104, 0, 600, 10000)
+  speeds.record('local/a', 125, 0, 200, 10000, true)
+  assert.equal(speeds.record('local/b', 50, 0, 300, 1000, true), 'local/b (agent) · 50 tok/s · ttft 0.3s')
+  assert.deepEqual(speeds.rows(), [
+    '  local/a · 11 tok/s · ttft 0.4s · 2 responses',
+    '  local/b · 50 tok/s · ttft 0.3s · 1 response',
+  ])
+  speeds.record('local/a', 9000, 0, 100, 1000)
+  assert.equal(speeds.rows()[0], '  local/a · 13 tok/s · ttft 0.2s · 3 responses')
+  assert.deepEqual(new SessionSpeeds().rows(), [])
 })
 
-test('proxy-only list rejects empty, incomplete and malformed catalogs', () => {
-  const ok = JSON.stringify({ data: [{ id: 'gpt/a' }, { id: 'local/b' }] })
-  assert.deepEqual(modelsFrom(ok, true), [['gpt/a', 'gpt/a'], ['local/b', 'local/b']])
-  for (const bad of [
-    JSON.stringify({ data: [] }),
-    JSON.stringify({ data: [{ id: 'unprefixed' }] }),
-    JSON.stringify({ data: [{ id: 'gpt/a' }, { id: 'gpt/b c' }] }),
-    JSON.stringify({ data: [{ id: 'gpt/a' }, {}] }),
-    JSON.stringify({ data: [{ id: 'gpt/a' }], has_more: true }),
-    JSON.stringify({ data: [{ id: 'gpt/a' }], next_page_token: 'next' }),
-  ]) {
-    assert.throws(() => modelsFrom(bad, true), /incomplete|no model list/, bad)
-  }
-  assert.deepEqual(modelsFrom(JSON.stringify({ data: [{ id: 'unprefixed' }] })), [['unprefixed', 'unprefixed']])
-})
-
-test('proxy-only list owns only its own availableModels', () => {
-  const wanted = ['gpt/a', 'gpt/check']
-  const set = planRestriction({ theme: 'dark' }, wanted)
-  assert.deepEqual(set.settings, { theme: 'dark', availableModels: wanted })
-  assert.deepEqual(set.owned, wanted)
-  assert.equal(set.conflict, false)
-  // nothing to change once it matches
-  assert.equal(planRestriction(set.settings!, wanted, wanted).settings, null)
-  // a user-managed list (or one edited since) is never touched
-  const foreign = { availableModels: ['gpt/other'] }
-  assert.deepEqual(planRestriction(foreign, wanted), { settings: null, owned: undefined, conflict: true })
-  assert.equal(planRestriction(foreign, undefined, undefined).settings, null)
-  assert.equal(planRestriction({ availableModels: wanted }, wanted).settings, null)
-  // removal only restores when the list is still ours
-  assert.deepEqual(planRestriction(set.settings!, undefined, wanted).settings, { theme: 'dark' })
-  assert.equal(planRestriction({ availableModels: ['edited'] }, undefined, wanted).settings, null)
-  // opt-out with nothing to remove is a no-op
-  assert.equal(planRestriction({ theme: 'dark' }, undefined, undefined).settings, null)
+test('subagent speeds', () => {
+  assert.ok(sameModel('claude-opus-5-5[1m]', 'claude-opus-5-5'))
+  assert.ok(!sameModel('tff/kimi-k3.1-pro', 'claude-opus-5-5'))
+  assert.ok(!sameModel('', ''))
+  const kimi = 'tff/kimi (agent) · 70 tok/s · ttft 3.4s'
+  let list = withAgentSpeed([], 'tff/kimi', kimi)
+  list = withAgentSpeed(list, 'gpt/x', 'gpt/x (agent) · 40 tok/s · ttft 9.0s')
+  list = withAgentSpeed(list, 'tff/kimi', 'tff/kimi (agent) · 80 tok/s · ttft 2.0s')
+  assert.deepEqual(list, ['gpt/x (agent) · 40 tok/s · ttft 9.0s', 'tff/kimi (agent) · 80 tok/s · ttft 2.0s'])
+  for (const m of ['a/1', 'a/2', 'a/3']) list = withAgentSpeed(list, m, `${m} (agent) · 1 tok/s · ttft 0.0s`)
+  assert.equal(list.length, 3)
 })
