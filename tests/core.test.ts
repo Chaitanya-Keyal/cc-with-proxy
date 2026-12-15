@@ -8,6 +8,7 @@ import {
   buildPicker,
   checkModel,
   checkerChain,
+  speedLabel,
   CLAUDE_CHECKER,
   isCheckerModel,
   claudeLimitsFrom,
@@ -414,4 +415,17 @@ test('settings sync claims only settings it actually manages', () => {
   assert.equal(unchanged.settings, null)
   assert.deepEqual(unchanged.ownedPicker, picker)
   assert.deepEqual(unchanged.ownedEnv, myEnv)
+})
+
+test('response speed', () => {
+  // 350 tokens in 3.5 s, the first after 1.5 s (hidden reasoning counts against the whole time).
+  assert.equal(speedLabel('gpt/x', 350, 1000, 2500, 4500), 'gpt/x · 100 tok/s · ttft 1.5s')
+  assert.equal(speedLabel('gpt/x', 50, 0, 990, 1000), 'gpt/x · 50 tok/s · ttft 1.0s')
+  // No first chunk seen: timed from the start.
+  assert.equal(speedLabel('gpt/x', 30, 0, 0, 3000), 'gpt/x · 10 tok/s · ttft 0.0s')
+  assert.equal(speedLabel('gpt/x', 0, 0, 10, 1000), undefined)
+  assert.equal(speedLabel('gpt/x', 10, 1000, 1000, 1000), undefined)
+  assert.equal(config('').show_speed, false)
+  assert.equal(config('show_speed = true').show_speed, true)
+  assert.throws(() => config('show_speed = "yes"'), ConfigError)
 })

@@ -21,5 +21,6 @@
       "description": "This machine's client key for the proxy. Claude Code keeps it in its credential store and the plugin sends it only to the proxy.",
       "sensitive": true
     }
-  }
+  },
+  "types": "./types/index.d.ts"
 }

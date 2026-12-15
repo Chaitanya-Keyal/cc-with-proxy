@@ -25,6 +25,8 @@ export type Config = {
   max_tools: Record<string, number>
   keep_mcp: string[]
   fast: string[]
+  /** Add each model response's tokens per second and time to first token (ttft) to the status line. */
+  show_speed: boolean
   picker: Picker
   /** Where ccp keeps its files (fast-mode markers, request logs): ~/.cache/ccp. */
   state_dir: string
@@ -284,6 +286,20 @@ export function claudeLimitsFrom(headers: Record<string, string>, now: number): 
   return five_hour || seven_day ? { at: now, five_hour, seven_day } : null
 }
 
+// ---------------------------------------------------------------- response speed
+
+/**
+ * One response's speed: output tokens over the whole response time, and the wait for its first
+ * chunk. Times in ms. Undefined when there is nothing to show. Not over streaming time alone: some
+ * providers send hidden reasoning unstreamed, which would count its tokens against seconds of text.
+ */
+export function speedLabel(model: string, outputTokens: number, startedMs: number, firstMs: number, endMs: number): string | undefined {
+  if (!(outputTokens > 0) || !(endMs > startedMs)) return undefined
+  const first = firstMs > startedMs && firstMs <= endMs ? firstMs : startedMs
+  const tps = Math.round(outputTokens / ((endMs - startedMs) / 1000))
+  return `${model} · ${tps} tok/s · ttft ${((first - startedMs) / 1000).toFixed(1)}s`
+}
+
 // ---------------------------------------------------------------- settings (config.toml)
 
 export class ConfigError extends Error {}
@@ -299,6 +315,7 @@ const DEFAULTS = {
   max_tools: {} as Record<string, number>,
   keep_mcp: [] as string[],
   fast: [] as string[],
+  show_speed: false,
   picker: {} as Record<string, unknown>,
 }
 const PICKER_DEFAULTS: Picker = { sources: [], tiers: [], default_behaves_as: 'claude-sonnet-5-5', extra: [], hide: [] }
