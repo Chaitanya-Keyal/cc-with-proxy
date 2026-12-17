@@ -106,6 +106,35 @@ proxy_reviews_auto_mode = true
 
 Proxy requests then keep Claude Code's review request (`safeguards` and its beta header) for the proxy. Without a subscription, the plugin also stops setting `CLAUDE_CODE_AUTO_MODE_SERVER=0`, so Claude Code asks for the review. `auto_mode_model` and its fallbacks still back up Claude Code's own classifier where it runs. If the proxy gives no verdict, Claude Code doesn't run the tool call. The reviewer model sees the conversation and the tool calls.
 
+In this mode Claude Code waits for a verdict on nearly every action of a proxy model, including edits inside the project and plain shell commands; only file reads go ahead regardless (as of Claude Code 2.1.351). Each reply with tool calls costs one reviewer request and waits for it, so pick a fast reviewer.
+
+#### Setting it up on CLIProxyAPI
+
+[Auto Mode Review](https://github.com/lrussell887/cpa-plugin-auto-mode-review) is a CLIProxyAPI plugin. It reads the review request, asks a reviewer model that your proxy serves, and adds the verdicts to the response. Its policy follows LiteLLM's. The fork at [Chaitanya-Keyal/cpa-plugin-auto-mode-review](https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review) adds `classifier_fallback_models`. CLIProxyAPI fails over between credentials of one model but not to another model, so without a backup, a rate-limited reviewer leaves every call unchecked and Claude Code won't run them.
+
+1. Get the plugin as a shared library for your proxy's platform. Use a release from the plugin's repository, or build it with Go: `go build -buildmode=c-shared -o auto-mode-review.so .` (`make` does the same). Its `go.mod` pins the CLIProxyAPI SDK version, so match it to your proxy and rebuild when you upgrade the proxy. A plugin runs inside the proxy with every upstream key, so read the source before loading it.
+2. Put the file in a folder the proxy reads, and enable it in the proxy's `config.yaml`:
+
+   ```yaml
+   plugins:
+     enabled: true
+     dir: "/plugins"
+     configs:
+       auto-mode-review:
+         enabled: true
+         classifier_model: "gpt/checker"
+         classifier_fallback_models: ["local/checker"]   # fork only
+   ```
+
+   Pick reviewers whose providers may see your conversations. Put backups on a different provider from `classifier_model`, so one rate limit doesn't stop both.
+3. In Docker, mount the folder read-only (`./plugins:/plugins:ro`). CLIProxyAPI copies each plugin into `/tmp/cliproxy-pluginhost` and loads it from there. If `/tmp` is a `noexec` tmpfs, as in hardened Compose files, loading fails with `failed to map segment from shared object`. Give only that folder its own tmpfs, owned by the proxy's user, so `/tmp` stays `noexec`:
+
+   ```yaml
+   tmpfs: ["/tmp", "/tmp/cliproxy-pluginhost:exec,mode=0700,uid=<proxy uid>,gid=<proxy uid>,size=64m"]
+   ```
+
+4. The proxy log should show `plugin registered plugin_id=auto-mode-review`. A failed or slow review logs a line starting with `auto mode reviewer`. Then set `proxy_reviews_auto_mode = true` and restart Claude Code. Do it in this order. Until the option is on, Claude Code checks proxy models' actions with its own classifier, through `auto_mode_model`. Once it's on, Claude Code won't run a call that comes back without a verdict.
+
 ## Without a Claude subscription
 
 Configure the plugin and create `~/.config/ccp/config.toml` with your own proxy model ID:
