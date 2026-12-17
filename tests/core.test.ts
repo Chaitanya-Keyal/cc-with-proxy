@@ -142,6 +142,10 @@ test('proxy cooldown: seconds, HTTP dates, unix timestamps and bounded default',
 test('beta filter', () => {
   assert.equal(filterBeta('oauth-2025-04-20, dangerous-tool-use-2026-09-03,context-1m-2025-08-07'), 'context-1m-2025-08-07')
   assert.equal(filterBeta('oauth-2025-04-20'), '')
+  // kept when the proxy answers auto mode's review
+  assert.equal(filterBeta('oauth-2025-04-20,dangerous-tool-use-2026-09-03', true), 'dangerous-tool-use-2026-09-03')
+  assert.equal(proxyHeaders({ 'anthropic-beta': 'dangerous-tool-use-2026-09-03' }, 'k', '', true)['anthropic-beta'], 'dangerous-tool-use-2026-09-03')
+  assert.equal('anthropic-beta' in proxyHeaders({ 'anthropic-beta': 'dangerous-tool-use-2026-09-03' }, 'k'), false)
 })
 
 test('proxy headers: no Claude credentials, the proxy key, filtered betas', () => {
@@ -178,6 +182,12 @@ test('body rewrite', () => {
   assert.equal('thread' in out, false)
   assert.equal('diagnostics' in out, false)
   assert.deepEqual(out.messages, [])
+  // the review request stays when the proxy answers it; account metadata never does
+  const sg = [{ type: 'dangerous_tool_use', classifier_context: { v: 1 } }]
+  const kept = proxyBody({ model: 'claude-x', safeguards: sg, metadata: { user_id: 'u' }, messages: [] },
+    'local/qwen3', { ...cfg(), proxy_reviews_auto_mode: true }, false)
+  assert.deepEqual(kept.safeguards, sg)
+  assert.equal('metadata' in kept, false)
 })
 
 test('fast mode', () => {
@@ -358,6 +368,12 @@ test('environment Claude Code needs', () => {
   assert.equal(env.CLAUDE_CODE_AUTO_MODE_SERVER, '0')
   assert.equal(env.ANTHROPIC_DEFAULT_MODEL, 'gpt/gpt-6')
   assert.equal(env.CLAUDE_CODE_AUTO_MODE_MODEL, NO_CHECK_MODEL)
+  // a proxy that answers the review: Claude Code keeps asking for it without a login
+  const reviewed = managedEnv(config('subscription = false\ndefault_model = "gpt/gpt-6"\nproxy_reviews_auto_mode = true'))
+  assert.equal('CLAUDE_CODE_AUTO_MODE_SERVER' in reviewed, false)
+  assert.equal(reviewed.ANTHROPIC_DEFAULT_MODEL, 'gpt/gpt-6')
+  assert.deepEqual(managedEnv(config('proxy_reviews_auto_mode = true')), {})
+  assert.throws(() => config('proxy_reviews_auto_mode = "yes"'), /proxy_reviews_auto_mode should be a true or false/)
 })
 
 test('/model rows', () => {

@@ -2,7 +2,7 @@
 
 `ccp` is a Claude Code plugin. Run `claude` as usual and use `/model` to switch between your Claude subscription and models served by your proxy, even in the middle of a conversation. Your choice stays saved unless you switch for the session only.
 
-You need Claude Code with mods (tested on 2.1.347) and a proxy that accepts Anthropic Messages requests at `/v1/messages` and lists models at `/v1/models`. Give every proxy model a prefixed ID such as `local/qwen3`. There's no separate launcher or local service to run.
+You need Claude Code with mods (tested on 2.1.351) and a proxy that accepts Anthropic Messages requests at `/v1/messages` and lists models at `/v1/models`. Give every proxy model a prefixed ID such as `local/qwen3`. There's no separate launcher or local service to run.
 
 ## Install
 
@@ -62,7 +62,7 @@ keep_mcp = ["docs"]
 
 - **Claude:** unprefixed models go to Claude Code's normal destination. `on_limit = "deny"` leaves a subscription limit intact. Set it to a proxy ID to retry the affected request there immediately and use that model until reset. `"api-key"` uses the same model under `api_prefix` and can incur API charges. A fallback sends the conversation to the proxy.
 - **Proxy:** ccp removes Claude credentials, account metadata and Anthropic-specific safety-review fields, adds the proxy key and preserves the session ID for prompt caching. Deferred tools become available when referenced. Tool limits favor built-ins, previously used tools and then `keep_mcp` servers.
-- **Auto mode:** with a subscription, Claude Code's own classifier checks actions on Claude as usual. While Claude is rate-limited, the plugin sends those checks to `auto_mode_model`, then `auto_mode_fallbacks`; without a backup they fail and Claude Code denies the action. Without a subscription, `auto_mode_model` is the checker and actions needing a check are denied if it is unset. The chat fallback is never a checker. Set these only to models you trust with tool decisions and conversation context. Claude Code decides the verdict. Use Manual mode if checks are unavailable.
+- **Auto mode:** with `proxy_reviews_auto_mode = true` (below), the proxy reviews proxy models' tool calls. Otherwise, with a subscription, Claude Code's own classifier checks actions on Claude as usual. While Claude is rate-limited, the plugin sends those checks to `auto_mode_model`, then `auto_mode_fallbacks`; without a backup they fail and Claude Code denies the action. Without a subscription, `auto_mode_model` is the checker and actions needing a check are denied if it is unset. The chat fallback is never a checker. Set these only to models you trust with tool decisions and conversation context. Claude Code decides the verdict. Use Manual mode if checks are unavailable.
 - **Speed:** `show_speed = true` adds each model response's speed to the status line, dim: output tokens per second over the whole response, and the time to its first token (ttft), for Claude and proxy models alike. Output tokens include hidden thinking. A subagent on another model gets its own reading, marked `(agent)`, until the next prompt. `/usage` shows median tok/s, median ttft and response count for each model, including subagent responses. Readings stay in memory and start over on restart or plugin reload.
 - **Picker:** `picker.sources`, `picker.tiers`, `picker.hide` and `picker.extra` control ordering, labels, model behavior and visibility. Unprefixed proxy IDs are skipped. Claude Code can hide IDs containing `claude-fable` on plans without Fable; give them a different alias on the proxy.
 
@@ -95,6 +95,16 @@ auto_mode_fallbacks = ["local/checker"]
 ```
 
 With a subscription, checks run on Claude first, then `gpt/checker`, then `local/checker`. Without one, they start at `auto_mode_model` and Claude entries are skipped. The plugin skips providers in cooldown and tries the next checker on a rate-limit response. A Claude throttle that doesn't exhaust the subscription pauses only the checker, not chat. Each prefix is one quota pool, so a second model from a pool already in the chain is skipped. This list never applies to chat, and an invalid verdict does not trigger another attempt. Claude Code still decides whether to allow the action. Every listed checker may receive tool inputs and conversation context.
+
+### Proxy-side auto-mode review
+
+Claude Code is moving auto mode's check to the API: each model response carries a verdict for its tool calls, and from February 16, 2027 Claude Code stops falling back to its own classifier. Anthropic's API returns those verdicts for Claude models, but a proxy usually doesn't. For proxy models, a proxy can return them itself. For CLIProxyAPI, the [Auto Mode Review](https://github.com/lrussell887/cpa-plugin-auto-mode-review) plugin asks a reviewer model of your choice. Once your proxy does this, set:
+
+```toml
+proxy_reviews_auto_mode = true
+```
+
+Proxy requests then keep Claude Code's review request (`safeguards` and its beta header) for the proxy. Without a subscription, the plugin also stops setting `CLAUDE_CODE_AUTO_MODE_SERVER=0`, so Claude Code asks for the review. `auto_mode_model` and its fallbacks still back up Claude Code's own classifier where it runs. If the proxy gives no verdict, Claude Code doesn't run the tool call. The reviewer model sees the conversation and the tool calls.
 
 ## Without a Claude subscription
 

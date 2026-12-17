@@ -35,6 +35,10 @@ subscription = true
 # auto_mode_model = "gpt/checker"
 # auto_mode_fallbacks = ["local/checker"]
 
+# Your proxy reviews proxy models' tool calls for auto mode (e.g. CLIProxyAPI's Auto Mode Review
+# plugin): proxy requests keep Claude Code's review request. The reviewer sees the conversation.
+# proxy_reviews_auto_mode = true
+
 # Add each model response's speed to the status line: output tokens per second over the whole
 # response, and the time to its first token (ttft). Output tokens include hidden thinking. Off by default.
 # /usage also shows per-model session medians and counts, including subagent responses.

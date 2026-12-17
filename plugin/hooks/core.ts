@@ -27,6 +27,12 @@ export type Config = {
   fast: string[]
   /** Add each model response's tokens per second and time to first token (ttft) to the status line. */
   show_speed: boolean
+  /**
+   * The proxy answers auto mode's review of proxy models' tool calls (a reviewer in front of
+   * them, such as CLIProxyAPI's auto-mode-review plugin): requests to the proxy keep the review
+   * request, and without a subscription Claude Code asks for it.
+   */
+  proxy_reviews_auto_mode: boolean
   picker: Picker
   /** Where ccp keeps its files (fast-mode markers, request logs): ~/.cache/ccp. */
   state_dir: string
@@ -137,12 +143,15 @@ export function isFast(cfg: Config, target: string, sessionFast: boolean): boole
   return sessionFast && cfg.fast.some(f => glob(f, target))
 }
 
-/** anthropic-beta values that only make sense on Anthropic with a claude.ai login are dropped. */
-export function filterBeta(v: string): string {
+/**
+ * anthropic-beta values that only make sense on Anthropic with a claude.ai login are dropped, and
+ * auto mode's review beta unless the proxy answers the review (`review`).
+ */
+export function filterBeta(v: string, review = false): string {
   return v
     .split(',')
     .map(s => s.trim())
-    .filter(b => b && !b.startsWith('oauth-') && !b.startsWith('dangerous-tool-use'))
+    .filter(b => b && !b.startsWith('oauth-') && (review || !b.startsWith('dangerous-tool-use')))
     .join(',')
 }
 
@@ -152,12 +161,12 @@ const DROP_HEADERS = new Set(['authorization', 'x-api-key', 'cookie', 'anthropic
  * Headers for the proxy: Claude Code's, without its credentials, with the proxy's key and the
  * session id (CLIProxyAPI keys ChatGPT's prompt cache on it; Claude Code only sends it to gateways).
  */
-export function proxyHeaders(headers: Record<string, string>, key: string, sessionId = ''): Record<string, string> {
+export function proxyHeaders(headers: Record<string, string>, key: string, sessionId = '', review = false): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(headers)) {
     const name = k.toLowerCase()
     if (name === 'anthropic-beta') {
-      const kept = filterBeta(v)
+      const kept = filterBeta(v, review)
       if (kept) out[name] = kept
     } else if (!DROP_HEADERS.has(name)) {
       out[k] = v
@@ -171,14 +180,14 @@ export function proxyHeaders(headers: Record<string, string>, key: string, sessi
 type Obj = Record<string, any>
 
 /**
- * Body for the proxy: the proxy model, no safety-review request, no account metadata, no
+ * Body for the proxy: the proxy model, no safety-review request (unless the proxy answers it), no account metadata, no
  * Anthropic-only continuation fields (`thread`, `diagnostics`), deferred tools resolved the way
  * Anthropic's server would, and the tool list cut to a provider's limit. `speed: "fast"` goes
  * out only when `fast` says so, never because Claude Code sent it.
  */
 export function proxyBody(body: Obj, target: string, cfg: Config, fast: boolean, log?: (s: string) => void): Obj {
   const o: Obj = { ...body }
-  delete o.safeguards
+  if (!cfg.proxy_reviews_auto_mode) delete o.safeguards
   delete o.metadata
   delete o.thread
   delete o.diagnostics
@@ -367,6 +376,7 @@ const DEFAULTS = {
   keep_mcp: [] as string[],
   fast: [] as string[],
   show_speed: false,
+  proxy_reviews_auto_mode: false,
   picker: {} as Record<string, unknown>,
 }
 const PICKER_DEFAULTS: Picker = { sources: [], tiers: [], default_behaves_as: 'claude-sonnet-5-5', extra: [], hide: [] }
@@ -441,7 +451,8 @@ export function managedEnv(cfg: Config): Record<string, string> {
   const env: Record<string, string> = {}
   if (!cfg.subscription) {
     env.ANTHROPIC_AUTH_TOKEN = NO_LOGIN_TOKEN
-    env.CLAUDE_CODE_AUTO_MODE_SERVER = '0' // Anthropic's server-side review needs a Claude login
+    // Anthropic's server-side review needs a Claude login; a proxy that answers it needs none.
+    if (!cfg.proxy_reviews_auto_mode) env.CLAUDE_CODE_AUTO_MODE_SERVER = '0'
     env.ANTHROPIC_DEFAULT_MODEL = cfg.default_model
   }
   // With a subscription Claude Code keeps its own Claude classifier; the plugin moves those
