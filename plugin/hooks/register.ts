@@ -359,12 +359,16 @@ export const register: Register = (on, options) => {
     // With a subscription, Claude Code's own classifier checks on Claude; its requests fall
     // back to auto_mode_model and auto_mode_fallbacks on a Claude limit.
     const checker = checkModel(cfg)
-    if (checker === NO_CHECK_MODEL || (checker !== CLAUDE_CHECKER && checker !== await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL'))) {
-      return { decision: 'deny', reason: 'No active proxy safety checker. Set auto_mode_model in config.toml and restart Claude Code, or use Manual mode.' }
-    }
-    if (checker === CLAUDE_CHECKER && checkerChain(cfg, checker).length === 1
-      && (await pausedUntil($, 'Claude', true)) > Date.now() / 1000) {
-      return { decision: 'deny', reason: 'No active proxy safety checker while Claude is rate-limited. Set auto_mode_model in config.toml, or use Manual mode.' }
+    // A proxy that answers the review gives the verdict itself. Without it, Claude Code's own
+    // classifier still falls back to the checker route below, which refuses NO_CHECK_MODEL.
+    if (!cfg.proxy_reviews_auto_mode) {
+      if (checker === NO_CHECK_MODEL || (checker !== CLAUDE_CHECKER && checker !== await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL'))) {
+        return { decision: 'deny', reason: 'No active proxy safety checker. Set auto_mode_model in config.toml and restart Claude Code, or use Manual mode.' }
+      }
+      if (checker === CLAUDE_CHECKER && checkerChain(cfg, checker).length === 1
+        && (await pausedUntil($, 'Claude', true)) > Date.now() / 1000) {
+        return { decision: 'deny', reason: 'No active proxy safety checker while Claude is rate-limited. Set auto_mode_model in config.toml, or use Manual mode.' }
+      }
     }
     checkerInFlight = checker
     checksInFlight++
@@ -428,7 +432,7 @@ export const register: Register = (on, options) => {
       const r = await next({
         ...e,
         url: cfg.proxy_url.replace(/\/+$/, '') + path,
-        init: { ...init, headers: proxyHeaders(headers, st.key, st.sessionId), body: out, compress: undefined },
+        init: { ...init, headers: proxyHeaders(headers, st.key, st.sessionId, cfg.proxy_reviews_auto_mode), body: out, compress: undefined },
       })
       log($, cfg, `${method} ${path} model=${model ?? '-'} -> proxy ${to}${fast ? ' (fast)' : ''} ${r?.value?.status ?? '?'} ${Date.now() - started}ms`)
       return r
