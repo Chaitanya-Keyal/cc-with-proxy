@@ -104,7 +104,7 @@ Claude Code is moving auto mode's check to the API: each model response carries 
 proxy_reviews_auto_mode = true
 ```
 
-Proxy requests then keep Claude Code's review request (`safeguards` and its beta header) for the proxy. Without a subscription, the plugin also stops setting `CLAUDE_CODE_AUTO_MODE_SERVER=0`, so Claude Code asks for the review. `auto_mode_model` and its fallbacks still back up Claude Code's own classifier where it runs. If the proxy gives no verdict, Claude Code doesn't run the tool call. The reviewer model sees the conversation and the tool calls.
+Proxy requests then keep Claude Code's review request (`safeguards` and its beta header) for the proxy. When available, ccp tells the reviewer the current session's scratchpad path so it can distinguish routine temporary files from unrelated writes outside the project. The entire command still goes through review. Without a subscription, the plugin also stops setting `CLAUDE_CODE_AUTO_MODE_SERVER=0`, so Claude Code asks for the review. `auto_mode_model` and its fallbacks still back up Claude Code's own classifier where it runs. If the proxy gives no verdict, Claude Code doesn't run the tool call. The reviewer model sees the conversation and the tool calls.
 
 In this mode Claude Code waits for a verdict on nearly every action of a proxy model, including edits inside the project, plain shell commands, web searches and subagents. Only `Read`, `ToolSearch`, `ListAgents`, `Skill` and `ReportFindings` run whatever their verdict says (as of Claude Code 2.1.351). Each reply with other tool calls costs one reviewer request and waits for it, so pick a fast reviewer.
 
