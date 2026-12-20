@@ -98,21 +98,25 @@ With a subscription, checks run on Claude first, then `gpt/checker`, then `local
 
 ### Proxy-side auto-mode review
 
-Claude Code is moving auto mode's check to the API: each model response carries a verdict for its tool calls, and from February 16, 2027 Claude Code stops falling back to its own classifier. Anthropic's API returns those verdicts for Claude models, but a proxy usually doesn't. For proxy models, a proxy can return them itself. For CLIProxyAPI, the [Auto Mode Review](https://github.com/lrussell887/cpa-plugin-auto-mode-review) plugin asks a reviewer model of your choice. Once your proxy does this, set:
+Claude subscription models use Anthropic's own review. For proxy models, enable this option **only after your proxy returns `safeguard_results`**. Claude Code's local classifier fallback ends February 16, 2027.
 
 ```toml
 proxy_reviews_auto_mode = true
 ```
 
-Proxy requests then keep Claude Code's review request (`safeguards` and its beta header) for the proxy. When available, ccp tells the reviewer the current session's scratchpad path so it can distinguish routine temporary files from unrelated writes outside the project. The entire command still goes through review. Without a subscription, the plugin also stops setting `CLAUDE_CODE_AUTO_MODE_SERVER=0`, so Claude Code asks for the review. `auto_mode_model` and its fallbacks still back up Claude Code's own classifier where it runs. If the proxy gives no verdict, Claude Code doesn't run the tool call. The reviewer model sees the conversation and the tool calls.
-
-In this mode Claude Code waits for a verdict on nearly every action of a proxy model, including edits inside the project, plain shell commands, web searches and subagents. Only `Read`, `ToolSearch`, `ListAgents`, `Skill` and `ReportFindings` run whatever their verdict says (as of Claude Code 2.1.351). Each reply with other tool calls costs one reviewer request and waits for it, so pick a fast reviewer.
+ccp forwards `safeguards` and its beta header to the proxy and, when available, identifies the session's scratchpad. This does not grant blanket access to `/tmp`. Without a subscription, ccp also stops disabling server-side review. `auto_mode_model` and its fallbacks apply only when Claude Code runs its own classifier.
 
 #### Setting it up on CLIProxyAPI
 
-[Auto Mode Review](https://github.com/lrussell887/cpa-plugin-auto-mode-review) is a CLIProxyAPI plugin. It reads the review request, asks a reviewer model that your proxy serves, and adds the verdicts to the response. Its policy follows LiteLLM's. The fork at [Chaitanya-Keyal/cpa-plugin-auto-mode-review](https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review) adds `classifier_fallback_models` and `unreviewed_tools`. The second skips the reviewer for the tools above, so a reply that only reads files costs no reviewer request. CLIProxyAPI fails over between credentials of one model but not to another model, so without a backup, a rate-limited reviewer leaves every call unchecked and Claude Code won't run them.
+The [Auto Mode Review plugin](https://github.com/lrussell887/cpa-plugin-auto-mode-review) asks a model served by CLIProxyAPI to review tool calls. The [ccp fork](https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review#review-policy) adds:
 
-1. Get the plugin as a shared library for your proxy's platform. Use a release from the plugin's repository, or build it with Go: `go build -buildmode=c-shared -o auto-mode-review.so .` (`make` does the same). Its `go.mod` pins the CLIProxyAPI SDK version, so match it to your proxy and rebuild when you upgrade the proxy. A plugin runs inside the proxy with every upstream key, so read the source before loading it.
+- A compact policy based on Claude Code's auto-mode defaults, not Anthropic's classifier. Omit `classifier_prompt` to use it.
+- `classifier_fallback_models` for reviewer failures across models, beyond CLIProxyAPI's credential retries.
+- `unreviewed_tools` to skip calls whose verdict Claude Code ignores. A read-only reply using just `Read` needs no reviewer request. Set `unreviewed_tools: []` to review every tool.
+
+Choose a fast reviewer: shell commands, edits, web searches and subagents can wait for a verdict. **Every reviewer, including backups, may receive conversation history and tool inputs.**
+
+1. Get the plugin as a shared library for your proxy's platform. For the fork features above, build from the fork rather than downloading an upstream binary: `go build -buildmode=c-shared -o auto-mode-review.so .` (`make` does the same). Its `go.mod` pins the CLIProxyAPI SDK version, so match it to your proxy and rebuild when you upgrade the proxy. A plugin runs inside the proxy with every upstream key, so read the source before loading it.
 2. Put the file in a folder the proxy reads, and enable it in the proxy's `config.yaml`:
 
    ```yaml
@@ -133,7 +137,7 @@ In this mode Claude Code waits for a verdict on nearly every action of a proxy m
    tmpfs: ["/tmp", "/tmp/cliproxy-pluginhost:exec,mode=0700,uid=<proxy uid>,gid=<proxy uid>,size=64m"]
    ```
 
-4. The proxy log should show `plugin registered plugin_id=auto-mode-review`. A failed or slow review logs a line starting with `auto mode reviewer`. Then set `proxy_reviews_auto_mode = true` and restart Claude Code. Do it in this order. Until the option is on, Claude Code checks proxy models' actions with its own classifier, through `auto_mode_model`. Once it's on, Claude Code won't run a call that comes back without a verdict.
+4. Confirm `plugin registered plugin_id=auto-mode-review` in the proxy log. Then enable `proxy_reviews_auto_mode` in ccp and restart Claude Code. If required calls stall or fail, check the proxy log for `auto mode reviewer` errors and verify reviewer availability.
 
 ## Without a Claude subscription
 
