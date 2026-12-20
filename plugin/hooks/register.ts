@@ -428,7 +428,10 @@ export const register: Register = (on, options) => {
       }
       const fast = !judging && isFast(cfg, to, await fastOn($, cfg))
       const isObject = body && typeof body === 'object' && !Array.isArray(body)
-      const out = isObject ? JSON.stringify(proxyBody(body, to, cfg, fast, s => log($, cfg, s))) : init.body
+      const scratchpad = cfg.proxy_reviews_auto_mode && Array.isArray(body?.safeguards)
+        ? await $.session.info().then(info => info.scratchpadDir).catch(() => undefined)
+        : undefined
+      const out = isObject ? JSON.stringify(proxyBody(body, to, cfg, fast, s => log($, cfg, s), scratchpad)) : init.body
       const r = await next({
         ...e,
         url: cfg.proxy_url.replace(/\/+$/, '') + path,

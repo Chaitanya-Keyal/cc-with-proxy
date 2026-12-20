@@ -171,6 +171,30 @@ test('proxy headers: no Claude credentials, the proxy key, filtered betas', () =
   assert.equal(proxyHeaders({ 'X-Claude-Code-Session-Id': 's0' }, 'k', 's1')['X-Claude-Code-Session-Id'], 's0')
 })
 
+test('only proxy review gets the current engine scratchpad; retries keep the original context', () => {
+  const mode = { environment: ['existing'], hard_deny: ['keep'] }
+  const context = { auto_mode: mode, trusted_directories: { additional: [] } }
+  const check = { type: 'dangerous_tool_use', classifier_context: context }
+  const other = { type: 'other', classifier_context: context }
+  const body = { safeguards: [check, other], messages: [{ role: 'user', content: '/tmp/another/scratchpad' }] }
+  const original = structuredClone(body)
+  const c = { ...cfg(), proxy_reviews_auto_mode: true }
+  const rewrite = (dir: string) => proxyBody(body, 'local/qwen3', c, false, undefined, dir).safeguards
+  for (const id of ['123', '456']) {
+    const dir = `/tmp/claude-1000/s/${id}/scratchpad`
+    const [review, unchanged] = rewrite(dir)
+    const [first, note, ...extra] = review.classifier_context.auto_mode.environment
+    assert.equal(first, 'existing')
+    assert.ok(note.includes(JSON.stringify(dir)))
+    assert.ok(!note.includes('another'))
+    assert.deepEqual(extra, [])
+    assert.deepEqual(review.classifier_context, { ...context, auto_mode: { ...mode, environment: [first, note] } })
+    assert.deepEqual(unchanged, original.safeguards[1])
+    assert.deepEqual(body, original)
+    assert.equal(proxyBody(body, 'local/qwen3', cfg(), false, undefined, dir).safeguards, undefined)
+  }
+})
+
 test('body rewrite', () => {
   const out = proxyBody({
     model: 'claude-x', safeguards: { a: 1 }, metadata: { user_id: 'u' }, thread: { id: 't1' },

@@ -179,15 +179,33 @@ export function proxyHeaders(headers: Record<string, string>, key: string, sessi
 
 type Obj = Record<string, any>
 
+// Only use the engine's path. Paths in a prompt, tool call or transcript are not authoritative.
+// Keep this descriptive: the reviewer still checks the entire call, including other effects.
+function withScratchpad(safeguards: unknown[], path: string) {
+  return safeguards.map((entry: any) => {
+    if (entry?.type !== 'dangerous_tool_use') return entry
+    const context = entry.classifier_context
+    const mode = context?.auto_mode ?? {}
+    const environment = mode.environment ?? []
+    if (!context || typeof context !== 'object' || Array.isArray(context) ||
+        typeof mode !== 'object' || Array.isArray(mode) || !Array.isArray(environment)) return entry
+    const note = `Claude Code's private scratchpad for this session is ${JSON.stringify(path)}. ` +
+      `Routine temporary file reads and writes confined to this directory are in scope, even outside the project. ` +
+      `This does not cover paths escaping it, other sessions, or any other effects of the command.`
+    return { ...entry, classifier_context: { ...context, auto_mode: { ...mode, environment: [...environment, note] } } }
+  })
+}
+
 /**
  * Body for the proxy: the proxy model, no safety-review request (unless the proxy answers it), no account metadata, no
  * Anthropic-only continuation fields (`thread`, `diagnostics`), deferred tools resolved the way
  * Anthropic's server would, and the tool list cut to a provider's limit. `speed: "fast"` goes
  * out only when `fast` says so, never because Claude Code sent it.
  */
-export function proxyBody(body: Obj, target: string, cfg: Config, fast: boolean, log?: (s: string) => void): Obj {
+export function proxyBody(body: Obj, target: string, cfg: Config, fast: boolean, log?: (s: string) => void, scratchpadDir?: string): Obj {
   const o: Obj = { ...body }
   if (!cfg.proxy_reviews_auto_mode) delete o.safeguards
+  else if (scratchpadDir && Array.isArray(o.safeguards)) o.safeguards = withScratchpad(o.safeguards, scratchpadDir)
   delete o.metadata
   delete o.thread
   delete o.diagnostics
