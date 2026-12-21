@@ -196,6 +196,10 @@ function withScratchpad(safeguards: unknown[], path: string) {
   })
 }
 
+/** Whether a request holds only the messages since the last one, the rest being in a thread at Anthropic. */
+export const continuesThread = (body: any): boolean =>
+  body?.thread?.type === 'continue' || typeof body?.thread?.previous_message_id === 'string'
+
 /**
  * Body for the proxy: the proxy model, no safety-review request (unless the proxy answers it), no account metadata, no
  * Anthropic-only continuation fields (`thread`, `diagnostics`), deferred tools resolved the way
@@ -464,9 +468,13 @@ export function parseConfig(raw: Record<string, unknown>, proxyUrl: string, stat
 /** Stops the login prompt without a subscription; never reaches a real service. */
 export const NO_LOGIN_TOKEN = 'ccp-no-subscription'
 
-/** The environment Claude Code needs from settings.json: no login without a subscription, auto mode's check model. */
+/** Whether Claude Code may send only the newest messages, continuing a thread kept at Anthropic. */
+const THREADS = 'CLAUDE_CODE_TETHER_LIVE'
+
+/** The environment Claude Code needs from settings.json: whole conversations, no login without a subscription, auto mode's check model. */
 export function managedEnv(cfg: Config): Record<string, string> {
-  const env: Record<string, string> = {}
+  // Any session can reach the proxy (/model, a fallback), and the proxy has no thread to continue.
+  const env: Record<string, string> = { [THREADS]: '0' }
   if (!cfg.subscription) {
     env.ANTHROPIC_AUTH_TOKEN = NO_LOGIN_TOKEN
     // Anthropic's server-side review needs a Claude login; a proxy that answers it needs none.
@@ -561,6 +569,13 @@ export function updateSettings(s: Settings, picker: ModelPicker | undefined, env
 
 /** Only claim settings we write or already own, not matching user-supplied values. */
 export function planSettings(s: Settings, picker: ModelPicker | undefined, env: Record<string, string>, lastEnv: Record<string, string>, lastPicker?: ModelPicker) {
+  // The user's own choice about threads stands, and must not stop the rest from syncing. The proxy
+  // route refuses a continuation either way.
+  const threads = s.env?.[THREADS]
+  if (threads !== undefined && threads !== lastEnv[THREADS]) {
+    env = { ...env }
+    delete env[THREADS]
+  }
   const settings = updateSettings(s, picker, env, lastEnv, lastPicker)
   const ownedEnv = Object.fromEntries(Object.entries(env).filter(([key, value]) =>
     s.env?.[key] !== value || lastEnv[key] === value,
