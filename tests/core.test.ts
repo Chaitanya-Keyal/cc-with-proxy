@@ -15,6 +15,7 @@ import {
   isCheckerModel,
   claudeLimitsFrom,
   managedEnv,
+  continuesThread,
   modelsFrom,
   parseConfig,
   planSettings,
@@ -118,7 +119,7 @@ test('with a subscription Claude checks first, then auto_mode_model, then its fa
   assert.ok(isCheckerModel('gpt/check', 'gpt/check'))
   assert.ok(!isCheckerModel('gpt/check', 'claude-sonnet-5'))
   assert.ok(!isCheckerModel('', undefined))
-  assert.deepEqual(managedEnv(c), {})
+  assert.deepEqual(managedEnv(c), WHOLE)
 })
 
 test('checker fallbacks are separate from chat and skip Claude without a subscription', () => {
@@ -301,6 +302,8 @@ test('Claude limits from reply headers', () => {
 
 // ---------------------------------------------------------------- config.toml
 
+// Every session sends whole conversations, whichever model it starts on.
+const WHOLE = { CLAUDE_CODE_TETHER_LIVE: '0' }
 const config = (text: string) => parseConfig(parseToml(text), 'http://proxy:8317/', '/home/me/.cache/ccp')
 
 test('toml', () => {
@@ -356,7 +359,7 @@ test('auto mode: a temporary pause does not change login settings or the chat fa
   assert.equal(decide(c, 'claude-sonnet-5-5', true, true), NO_CHECK_MODEL)
   assert.equal(decide(c, 'local/check', true, true), 'local/check')
   assert.equal(decide(c, 'claude-sonnet-5-5', false, true), null)
-  assert.deepEqual(managedEnv(c), {})
+  assert.deepEqual(managedEnv(c), WHOLE)
 })
 
 test('settings: refuses', () => {
@@ -383,9 +386,17 @@ test('settings: refuses', () => {
 
 // ---------------------------------------------------------------- settings.json
 
+test('a thread continuation is recognised; a new thread and a plain request hold everything', () => {
+  assert.ok(continuesThread({ thread: { type: 'continue', previous_message_id: 'm1' } }))
+  assert.ok(continuesThread({ thread: { previous_message_id: 'm1' } }))
+  assert.ok(!continuesThread({ thread: { type: 'create' } }))
+  assert.ok(!continuesThread({ diagnostics: { previous_message_id: 'm1' } }))
+  assert.ok(!continuesThread(undefined))
+})
+
 test('environment Claude Code needs', () => {
-  assert.deepEqual(managedEnv(config('')), {})
-  assert.deepEqual(managedEnv(config('auto_mode_model = "gpt/x"')), {})
+  assert.deepEqual(managedEnv(config('')), WHOLE)
+  assert.deepEqual(managedEnv(config('auto_mode_model = "gpt/x"')), WHOLE)
   assert.equal(managedEnv(config('subscription = false\ndefault_model = "gpt/gpt-6"\nauto_mode_model = "gpt/x"')).CLAUDE_CODE_AUTO_MODE_MODEL, 'gpt/x')
   const env = managedEnv(config('subscription = false\ndefault_model = "gpt/gpt-6"'))
   assert.ok(env.ANTHROPIC_AUTH_TOKEN)
@@ -396,7 +407,7 @@ test('environment Claude Code needs', () => {
   const reviewed = managedEnv(config('subscription = false\ndefault_model = "gpt/gpt-6"\nproxy_reviews_auto_mode = true'))
   assert.equal('CLAUDE_CODE_AUTO_MODE_SERVER' in reviewed, false)
   assert.equal(reviewed.ANTHROPIC_DEFAULT_MODEL, 'gpt/gpt-6')
-  assert.deepEqual(managedEnv(config('proxy_reviews_auto_mode = true')), {})
+  assert.deepEqual(managedEnv(config('proxy_reviews_auto_mode = true')), WHOLE)
   assert.throws(() => config('proxy_reviews_auto_mode = "yes"'), /proxy_reviews_auto_mode should be a true or false/)
 })
 
@@ -476,6 +487,24 @@ test('settings sync claims only settings it actually manages', () => {
   assert.equal(unchanged.settings, null)
   assert.deepEqual(unchanged.ownedPicker, picker)
   assert.deepEqual(unchanged.ownedEnv, myEnv)
+})
+
+test('message threads: ccp turns them off, but keeps a value the user set', () => {
+  const picker = buildPicker(cfg(), [['local/a', 'A']])
+  const off = managedEnv(config(''))
+  const plan = planSettings({}, picker, off, {})
+  assert.deepEqual(plan.settings!.env, off)
+  assert.deepEqual(removeSettings(plan.settings!, plan.ownedEnv, plan.ownedPicker), {})
+  for (const mine of ['0', '1', 'false']) {
+    const user = { env: { CLAUDE_CODE_TETHER_LIVE: mine } }
+    // set before ccp managed it, or changed since
+    for (const last of [{}, mine === '0' ? {} : off]) {
+      const kept = planSettings(user, picker, off, last)
+      assert.deepEqual(kept.settings, { ...user, modelPicker: picker })
+      assert.deepEqual(kept.ownedEnv, {})
+      assert.deepEqual(removeSettings(kept.settings!, kept.ownedEnv, kept.ownedPicker), user)
+    }
+  }
 })
 
 test('response speed', () => {

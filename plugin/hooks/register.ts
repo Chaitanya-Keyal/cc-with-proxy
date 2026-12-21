@@ -29,6 +29,7 @@ import {
   isFast,
   limitFrom,
   managedEnv,
+  continuesThread,
   modelsFrom,
   parseConfig,
   planSettings,
@@ -425,6 +426,12 @@ export const register: Register = (on, options) => {
         return next(to === model ? e : {
           ...e, init: { ...init, body: JSON.stringify({ ...body, model: to }), compress: undefined },
         })
+      }
+      if (continuesThread(body)) {
+        log($, cfg, `${method} ${path} model=${model} -> refused (thread continuation)`)
+        return {
+          value: errorResponse(400, `${to} would only see your last message, not the conversation. Restart with claude --resume (if you set CLAUDE_CODE_TETHER_LIVE yourself, make it 0)`),
+        }
       }
       const fast = !judging && isFast(cfg, to, await fastOn($, cfg))
       const isObject = body && typeof body === 'object' && !Array.isArray(body)

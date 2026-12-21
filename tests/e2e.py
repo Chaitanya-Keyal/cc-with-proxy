@@ -375,6 +375,29 @@ def main():
         finally:
             r.stop()
 
+    # 12. Message threads: the proxy never gets a request with only the newest messages, on a proxy
+    # model or after a fallback from Claude. ccp's settings turn them off; until they apply (the
+    # session that writes them), a continuation is refused.
+    for name, config, model, limit in (("proxy model", "", "local/tool", False),
+                                       ("fallback", '[fallbacks]\n"claude-*" = ["local/tool"]\n', "claude-sonnet-5-5", True)):
+        r = Run(config, limit=limit)
+        try:
+            live = {"CLAUDE_CODE_TETHER_LIVE": "1"}
+            args = ("--model", model, "--dangerously-skip-permissions")
+            code, out = r.claude(*args, extra_env=live)
+            _, p = r.requests()
+            check(f"threads, {name}: a continuation is refused, not sent without its history", code != 0
+                  and "Restart with" in out and [len(x["json"]["messages"]) for x in p] == [2], out[-300:])
+            check(f"threads, {name}: turned off in settings.json",
+                  r.settings().get("env", {}).get("CLAUDE_CODE_TETHER_LIVE") == "0", r.settings().get("env"))
+            os.remove(os.path.join(r.proxy.log, "sent-tool"))
+            code, out = r.claude(*args, extra_env=live)
+            _, p = r.requests()
+            check(f"threads, {name}: after a restart every request has the whole conversation", code == 0
+                  and [len(x["json"]["messages"]) for x in p] == [2, 2, 4], [len(x["json"]["messages"]) for x in p])
+        finally:
+            r.stop()
+
     print("ALL PASS" if not failures else f"{len(failures)} FAILED: {', '.join(failures)}")
     sys.exit(1 if failures else 0)
 
