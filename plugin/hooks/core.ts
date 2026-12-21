@@ -329,6 +329,39 @@ export function claudeLimitsFrom(headers: Record<string, string>, now: number): 
   return five_hour || seven_day ? { at: now, five_hour, seven_day } : null
 }
 
+export type Limit = { name: string; used: number; reset?: number }
+export type ChatgptLimits = { plan?: string; signIn?: string; limits?: Limit[]; note?: string }
+
+/**
+ * An account row of `cswap codex status --json`. Older versions report only `usage.state` and
+ * `usage.windows`; everything else is optional. `note` says why numbers are old or missing.
+ */
+export function codexLimitsFrom(account: any, now: number): ChatgptLimits {
+  const { state } = account.usage
+  const ok = state === 'ok'
+  const reading = ok ? account.usage : account.lastGoodUsage
+  const failure = state === 'unavailable' ? account.usageError ?? state : state
+  const advice: string | undefined = {
+    'login expired': 'login expired: use Codex once to renew it',
+    'sign in again': 'sign in again: run codex login',
+  }[state as string]
+  if (!reading) return { note: advice ?? `no limits: ${failure}` }
+
+  const window = (seconds: number) => ({ 18000: '5-hour', 604800: 'week' })[seconds] ?? until(seconds, 0)
+  // An old reading's window can have reset since: then its reset time says nothing.
+  const limit = (name: string, w: any): Limit => ({ name, used: w.usedPercent, reset: ok || w.resetAt > now ? w.resetAt ?? undefined : undefined })
+  const limits = [
+    ...[18000, 604800].flatMap(s => reading.windows?.find((w: any) => w.seconds === s) ?? []).map(w => limit(window(w.seconds), w)),
+    // Padded like the plain names, so one limit's windows line up.
+    ...(reading.scoped ?? []).map((w: any) => limit(`${w.name} ${window(w.seconds).padEnd(8)}`, w)),
+  ]
+  const plan = account.plan?.label
+  if (ok) return { plan, limits }
+  const age = `as of ${until(account.lastGoodAgeSeconds, 0)} ago`
+  if (state === 'sign in again') return { plan, signIn: advice, limits, note: `(${age})` }
+  return { plan, limits, note: `(${age}; ${advice ?? `last check failed: ${failure}`})` }
+}
+
 // ---------------------------------------------------------------- response speed
 
 function median(values: number[]): number {

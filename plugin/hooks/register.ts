@@ -9,8 +9,10 @@
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 import { atom, read, update } from 'claude-code'
 import {
+  type ChatgptLimits,
   type ClaudeLimits,
   type Config,
+  type Limit,
   type ModelPicker,
   NO_CHECK_MODEL,
   NO_LOGIN_TOKEN,
@@ -23,6 +25,7 @@ import {
   CLAUDE_CHECKER,
   isCheckerModel,
   claudeLimitsFrom,
+  codexLimitsFrom,
   decide,
   errorResponse,
   glob,
@@ -330,26 +333,19 @@ function modelEndpoint(url: string): boolean {
   return /\/v1\/messages(?:\/count_tokens)?\/?(?:\?|$)/.test(url)
 }
 
-type Limit = { used: number; reset?: number }
-
-/** The Codex login's limits, from claudex-swap's `cswap` or else codex-profiles; `note` says why there are none. */
-async function chatgptLimits($: EngineInterface): Promise<{ plan?: string; fiveHour?: Limit; week?: Limit; note?: string }> {
+/** The Codex login's limits, from claudex-swap's `cswap` or else codex-profiles, or else cswap's last good ones. */
+async function chatgptLimits($: EngineInterface, now: number): Promise<ChatgptLimits> {
   const run = (cmd: string[]) => $.process.run(cmd, { timeoutMs: 15000 }).then(r => JSON.parse(r.stdout)).catch(() => undefined)
-  const cswap = (await run(['cswap', 'codex', 'status', '--json']))?.accounts?.[0]?.usage
-  if (cswap?.state === 'ok') {
-    const limit = (seconds: number): Limit | undefined => {
-      const w = cswap.windows?.find((x: any) => x.seconds === seconds)
-      return w && { used: w.usedPercent, reset: w.resetAt ?? undefined }
-    }
-    return { fiveHour: limit(18000), week: limit(604800) }
-  }
+  const account = (await run(['cswap', 'codex', 'status', '--json']))?.accounts?.[0]
+  const cswap = account?.usage && codexLimitsFrom(account, now)
+  if (account?.usage?.state === 'ok') return cswap
   const profiles = await run(['codex-profiles', 'status', '--json'])
   const b = profiles?.usage?.state === 'ok' && profiles.usage.buckets?.find((x: any) => x.id === 'codex')
   if (b) {
-    const limit = (w: any): Limit | undefined => w && { used: 100 - w.left_percent, reset: w.reset_at }
-    return { plan: profiles.plan, fiveHour: limit(b.five_hour), week: limit(b.weekly) }
+    const limit = (name: string, w: any): Limit[] => (w ? [{ name, used: 100 - w.left_percent, reset: w.reset_at }] : [])
+    return { plan: profiles.plan, limits: [...limit('5-hour', b.five_hour), ...limit('week', b.weekly)] }
   }
-  if (cswap) return { note: cswap.state === 'login expired' ? 'login expired: use Codex once to renew it' : `no limits: ${cswap.state}` }
+  if (cswap) return cswap
   return { note: profiles ? 'no limits available' : 'add your Codex login to claudex-swap (cswap codex add) to see its limits here' }
 }
 
@@ -641,7 +637,7 @@ export const register: Register = (on, options) => {
 
     const [usage, codex, proxy] = await Promise.all([
       cfg.subscription ? $.session.usage().catch(() => undefined) : undefined,
-      chatgptLimits($),
+      chatgptLimits($, now),
       synced,
     ])
 
@@ -666,8 +662,8 @@ export const register: Register = (on, options) => {
     out.push(...await routingStatus($, cfg, now))
 
     out.push('', `ChatGPT plan${codex.plan ? ` (${codex.plan})` : ''}`)
-    if (codex.fiveHour) out.push(row('5-hour', codex.fiveHour.used, codex.fiveHour.reset))
-    if (codex.week) out.push(row('week', codex.week.used, codex.week.reset))
+    if (codex.signIn) out.push(`  ${codex.signIn}`)
+    for (const l of codex.limits ?? []) out.push(row(l.name, l.used, l.reset))
     if (codex.note) out.push(`  ${codex.note}`)
 
     const speeds = st.speeds.rows()
