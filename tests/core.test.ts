@@ -14,6 +14,7 @@ import {
   CLAUDE_CHECKER,
   isCheckerModel,
   claudeLimitsFrom,
+  codexLimitsFrom,
   managedEnv,
   continuesThread,
   modelsFrom,
@@ -298,6 +299,31 @@ test('Claude limits from reply headers', () => {
   }
   assert.deepEqual(claudeLimitsFrom(h, 5), { at: 5, five_hour: { used: 64, reset: 1797138000 }, seven_day: { used: 42, reset: 1797379200 } })
   assert.equal(claudeLimitsFrom({}, 5), null)
+})
+
+test('ChatGPT limits from cswap: old and new versions, failed checks, extra limits', () => {
+  const windows = [{ usedPercent: 61, seconds: 604800, resetAt: 9000 }, { usedPercent: 42, seconds: 18000, resetAt: 2000 }]
+  const limits = [{ name: '5-hour', used: 42, reset: 2000 }, { name: 'week', used: 61, reset: 9000 }]
+  const from = (state: string, row = {}, usage = {}) => codexLimitsFrom({ usage: { state, ...usage }, ...row }, 1000)
+
+  // Before cswap had the plan and the last good numbers.
+  assert.deepEqual(from('ok', {}, { windows }), { plan: undefined, limits })
+  assert.deepEqual(from('rate limited'), { note: 'no limits: rate limited' })
+  assert.deepEqual(from('login expired'), { note: 'login expired: use Codex once to renew it' })
+  assert.deepEqual(from('sign in again'), { note: 'sign in again: run codex login' })
+
+  const plan = { label: 'Plus' }
+  const scoped = [{ name: 'Extra', usedPercent: 3, seconds: 18000, resetAt: null }, { name: 'Extra', usedPercent: 1, seconds: 86400, resetAt: 5000 }]
+  assert.deepEqual(from('ok', { plan }, { windows: [], scoped }), {
+    plan: 'Plus',
+    limits: [{ name: 'Extra 5-hour  ', used: 3, reset: undefined }, { name: 'Extra 1d0h    ', used: 1, reset: 5000 }],
+  })
+
+  const old = { plan, lastGoodUsage: { windows }, lastGoodAgeSeconds: 720.1 }
+  assert.deepEqual(from('unavailable', { ...old, usageError: 'timeout' }), { plan: 'Plus', limits, note: '(as of 12m ago; last check failed: timeout)' })
+  assert.deepEqual(from('sign in again', old), { plan: 'Plus', signIn: 'sign in again: run codex login', limits, note: '(as of 12m ago)' })
+  // The 5-hour window has reset since the reading.
+  assert.equal(codexLimitsFrom({ usage: { state: 'rate limited' }, ...old }, 3000).limits?.[0]?.reset, undefined)
 })
 
 // ---------------------------------------------------------------- config.toml
