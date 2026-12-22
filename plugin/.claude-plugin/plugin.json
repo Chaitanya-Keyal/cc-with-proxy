@@ -1,6 +1,6 @@
 {
   "name": "ccp",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Every model your model proxy serves in Claude Code's /model, next to your Claude subscription: routing, on_limit, tool limits, /fast on proxy models, and /usage with Claude, ChatGPT and proxy limits",
   "author": {
     "name": "Chaitanya-Keyal",
