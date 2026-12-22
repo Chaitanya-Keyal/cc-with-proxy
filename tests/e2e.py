@@ -223,7 +223,7 @@ def main():
               and all(x['headers'].get('x-api-key') == KEY for x in p))
         _, usage = r.claude('--model', 'claude-sonnet-5-5', prompt='/usage')
         check('/usage lists cooldowns and active route', 'Claude limit reached' in usage
-              and 'limited/a limit reached, trying again in 5m' in usage
+              and 'limited/a limit reached, trying again within a minute' in usage
               and 'Chat fallback: claude-sonnet-5-5 → local/qwen3' in usage, usage[:300])
         code, out = r.claude('--model', 'claude-sonnet-5-5')
         a, p = r.requests()
@@ -232,7 +232,7 @@ def main():
     finally:
         r.stop()
 
-    # A proxy 429 (Retry-After: 10 minutes) pauses that model only, for 5 minutes at most.
+    # A proxy 429 (Retry-After: 10 minutes) pauses that model only, for a minute at most.
     r = Run('[fallbacks]\n"limited/*" = ["local/qwen3"]\n')
     try:
         sent = lambda: [x['json']['model'] for x in r.requests()[1]]
@@ -243,8 +243,8 @@ def main():
         check('an old prefix-wide pause is ignored', old and sent() == ['limited/a', 'local/qwen3'], sent())
         _, usage = r.claude('--model', 'limited/a', prompt='/usage')
         check('/usage says when the paused model is tried again', 'limited/ limit' not in usage
-              and re.search(r'Chat fallback: limited/a → local/qwen3, trying limited/a again in [45]m', usage)
-              and re.search(r'limited/a limit reached, trying again in [45]m', usage), usage[:400])
+              and 'Chat fallback: limited/a → local/qwen3, trying limited/a again within a minute' in usage
+              and 'limited/a limit reached, trying again within a minute' in usage, usage[:400])
         r.claude('--model', 'limited/b')
         check('a sibling model is still tried', sent()[2:] == ['limited/b', 'local/qwen3'], sent())
         ok = expire()

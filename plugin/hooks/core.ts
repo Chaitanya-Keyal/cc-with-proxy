@@ -143,9 +143,9 @@ export function proxyReset(headers: Record<string, string>, now: number): number
   return now + 60
 }
 
-/** When to try a rate-limited proxy model again: within 5 minutes, as the proxy may switch accounts long before the reset. */
+/** When to try a rate-limited proxy model again: within a minute, as the proxy may switch accounts long before the reset. */
 export function proxyRetry(headers: Record<string, string>, now: number): number {
-  return Math.min(proxyReset(headers, now), now + 5 * 60)
+  return Math.min(proxyReset(headers, now), now + 60)
 }
 
 /** Whether Fast mode applies to a proxy model id: a `:fast` id always; a listed one when the session has it on. */

@@ -143,12 +143,12 @@ test('proxy cooldown: seconds, HTTP dates, unix timestamps and bounded default',
   assert.equal(proxyReset({ 'x-ratelimit-reset': '999' }, 1000), 1060)
 })
 
-test('a rate limit pauses one proxy model, for 5 minutes at most', () => {
+test('a rate limit pauses one proxy model, for a minute at most', () => {
   assert.equal(quotaPool('gpt/a:fast'), quotaPool('gpt/a'))
   assert.notEqual(quotaPool('gpt/b'), quotaPool('gpt/a'))
   assert.equal(quotaPool('claude-opus-5-5'), quotaPool('claude-haiku-5-5'))
-  assert.equal(proxyRetry({ 'retry-after': '604800' }, 1000), 1300)
-  assert.equal(proxyRetry({ 'x-ratelimit-reset': '9000' }, 1000), 1300)
+  assert.equal(proxyRetry({ 'retry-after': '604800' }, 1000), 1060)
+  assert.equal(proxyRetry({ 'x-ratelimit-reset': '9000' }, 1000), 1060)
   assert.equal(proxyRetry({ 'retry-after': '27' }, 1000), 1027)
   assert.equal(proxyRetry({}, 1000), 1060)
 })

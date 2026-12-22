@@ -243,13 +243,20 @@ async function pausedUntil($: EngineInterface, pool = 'Claude', checker = false)
   return typeof local === 'number' ? Math.max(shared, local) : shared
 }
 
+/** A proxy model's pause is too short for a countdown. */
+function retryIn(pool: string, at: number, now: number): string {
+  return pool === 'Claude' ? `in ${until(at, now)}` : 'within a minute'
+}
+
 /** Describe the next request's route, not a model's past response or verdict. */
 async function describeRoute($: EngineInterface, name: string, chain: string[], now: number, checker = false): Promise<string | undefined> {
   const [primary, ...backups] = chain
-  const paused = primary ? await pausedUntil($, quotaPool(primary), checker) : 0
+  if (!primary) return
+  const pool = quotaPool(primary)
+  const paused = await pausedUntil($, pool, checker)
   if (paused <= now) return
   for (const id of backups) {
-    if ((await pausedUntil($, quotaPool(id), checker)) <= now) return `${name} fallback: ${primary} → ${id}, trying ${primary} again in ${until(paused, now)}`
+    if ((await pausedUntil($, quotaPool(id), checker)) <= now) return `${name} fallback: ${primary} → ${id}, trying ${primary} again ${retryIn(pool, paused, now)}`
   }
   return `${name}: ${primary} rate-limited; no fallback available`
 }
@@ -273,7 +280,7 @@ async function routingStatus($: EngineInterface, cfg: Config, now: number): Prom
   for (const pool of pools) {
     const reset = await pausedUntil($, pool)
     if (reset <= now || (pool === 'Claude' && !cfg.subscription)) continue
-    rows.push(`  ${pool} limit reached, ${pool === 'Claude' ? 'resets' : 'trying again'} in ${until(reset, now)}`)
+    rows.push(`  ${pool} limit reached, ${pool === 'Claude' ? 'resets' : 'trying again'} ${retryIn(pool, reset, now)}`)
   }
   const checkerReset = await $.store.get(CLAUDE_CHECK_PAUSE)
   if (cfg.subscription && typeof checkerReset === 'number' && checkerReset > now) {
