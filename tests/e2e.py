@@ -200,6 +200,45 @@ def main():
     finally:
         r.stop()
 
+    # /usage with a stand-in cswap: which ChatGPT account the proxy uses.
+    r = Run("")
+    try:
+        bin_dir = os.path.join(r.tmp, "bin")
+        os.makedirs(bin_dir)
+        cswap = os.path.join(bin_dir, "cswap")
+        with open(cswap, "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> "$HOME/cswap-calls"\ncat "$HOME/cswap.json"\n')
+        os.chmod(cswap, 0o755)
+
+        def chatgpt(proxy=None):
+            accounts = [{"number": str(n), "alias": alias, "email": f"{n}@example.test", "active": n == 1,
+                         "plan": {"label": plan},
+                         "usage": {"state": "ok", "windows": [{"usedPercent": used, "seconds": 18000, "resetAt": None}]}}
+                        for n, alias, plan, used in ((1, None, "Plus", 10), (2, "office", "Pro", 20))]
+            view = {"schemaVersion": 1, "activeAccountNumber": "1", "accounts": accounts}
+            if proxy:
+                view["proxy"] = {"state": "ok", "selected": None, "selectedOnlyOnProxy": False, **proxy}
+            with open(os.path.join(r.tmp, "cswap.json"), "w") as f:
+                json.dump(view, f)
+            _, out = r.claude("--model", "local/qwen3", prompt="/usage",
+                              extra_env={"PATH": bin_dir + os.pathsep + os.environ["PATH"]})
+            return out[out.find("ChatGPT plan"):out.find("\n\nProxy")]
+
+        here, there = "  5-hour   10% used", "  5-hour   20% used"
+        for name, proxy, expected in (
+                ("cswap without a proxy", None, f"ChatGPT plan (Plus)\n{here}"),
+                ("the proxy uses this login", {"selected": "1"}, f"ChatGPT plan (Plus), this computer and the proxy\n{here}"),
+                ("the proxy uses another account", {"selected": "2"},
+                 f"ChatGPT plan (Plus), this computer\n{here}\n\nChatGPT plan (Pro), the proxy: office\n{there}"),
+                ("the proxy can't be reached", {"state": "unreachable"},
+                 f"ChatGPT plan (Plus)\n{here}\n  proxy account unknown: cswap can't reach the proxy")):
+            shown = chatgpt(proxy)
+            check(f"/usage, {name}", shown == expected, repr(shown))
+        calls = open(os.path.join(r.tmp, "cswap-calls")).read().splitlines()
+        check("/usage only lists accounts, once each time", calls == ["codex list --json"] * 4, calls)
+    finally:
+        r.stop()
+
     # 6. Subscription limit: the same request goes on to on_limit's model at once.
     code, out, a, p, _ = scenario("limit", 'on_limit = "local/qwen3"\n', "--model", "claude-sonnet-5-5", limit=True)
     check("limit: answered from on_limit's model", code == 0 and "pong" in out, out[-300:])

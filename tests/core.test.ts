@@ -26,6 +26,7 @@ import {
   filterBeta,
   isFast,
   limitFrom,
+  proxyAccount,
   proxyBody,
   proxyHeaders,
   proxyReset,
@@ -336,6 +337,21 @@ test('ChatGPT limits from cswap: old and new versions, failed checks, extra limi
   assert.deepEqual(from('sign in again', old), { plan: 'Plus', signIn: 'sign in again: run codex login', limits, note: '(as of 12m ago)' })
   // The 5-hour window has reset since the reading.
   assert.equal(codexLimitsFrom({ usage: { state: 'rate limited' }, ...old }, 3000).limits?.[0]?.reset, undefined)
+  // An account that isn't the login in use here.
+  assert.deepEqual(from('sign in again', { active: false, number: '2' }), { note: 'sign in again: run cswap codex login 2' })
+  assert.deepEqual(from('login expired', { active: false, number: '2' }), { note: 'no limits: login expired' })
+})
+
+test('the account the proxy uses', () => {
+  const accounts = [{ number: '1', active: true }, { number: '2', active: false }]
+  const from = (proxy?: object) => proxyAccount({ accounts, proxy })
+  assert.equal(from(), undefined)
+  assert.equal(proxyAccount(undefined), undefined)
+  assert.deepEqual(from({ state: 'ok', selected: '2', selectedOnlyOnProxy: false }), { account: accounts[1] })
+  assert.match(from({ state: 'ok', selected: null, selectedOnlyOnProxy: false })?.note ?? '', /no account chosen/)
+  assert.match(from({ state: 'ok', selected: null, selectedOnlyOnProxy: true })?.note ?? '', /isn't in cswap/)
+  assert.match(from({ state: 'unreachable', selected: null, selectedOnlyOnProxy: false })?.note ?? '', /can't reach/)
+  assert.match(from({ state: 'refused', selected: null, selectedOnlyOnProxy: false })?.note ?? '', /refused/)
 })
 
 // ---------------------------------------------------------------- config.toml

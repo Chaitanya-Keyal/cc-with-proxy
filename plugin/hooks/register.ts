@@ -37,6 +37,7 @@ import {
   parseConfig,
   planSettings,
   provider,
+  proxyAccount,
   proxyBody,
   proxySessionModel,
   proxyHeaders,
@@ -343,13 +344,16 @@ function modelEndpoint(url: string): boolean {
   return /\/v1\/messages(?:\/count_tokens)?\/?(?:\?|$)/.test(url)
 }
 
+function runJson($: EngineInterface, cmd: string[]): Promise<any> {
+  return $.process.run(cmd, { timeoutMs: 15000 }).then(r => JSON.parse(r.stdout)).catch(() => undefined)
+}
+
 /** The Codex login's limits, from claudex-swap's `cswap` or else codex-profiles, or else cswap's last good ones. */
-async function chatgptLimits($: EngineInterface, now: number): Promise<ChatgptLimits> {
-  const run = (cmd: string[]) => $.process.run(cmd, { timeoutMs: 15000 }).then(r => JSON.parse(r.stdout)).catch(() => undefined)
-  const account = (await run(['cswap', 'codex', 'status', '--json']))?.accounts?.[0]
+async function chatgptLimits($: EngineInterface, now: number, list: any): Promise<ChatgptLimits> {
+  const account = list?.accounts?.find((a: any) => a.active)
   const cswap = account?.usage && codexLimitsFrom(account, now)
   if (account?.usage?.state === 'ok') return cswap
-  const profiles = await run(['codex-profiles', 'status', '--json'])
+  const profiles = await runJson($, ['codex-profiles', 'status', '--json'])
   const b = profiles?.usage?.state === 'ok' && profiles.usage.buckets?.find((x: any) => x.id === 'codex')
   if (b) {
     const limit = (name: string, w: any): Limit[] => (w ? [{ name, used: 100 - w.left_percent, reset: w.reset_at }] : [])
@@ -651,9 +655,10 @@ export const register: Register = (on, options) => {
     const row = (name: string, pct: number, reset?: number) =>
       `  ${name.padEnd(8)}${`${Math.round(pct)}%`.padStart(4)} used${reset ? ` · resets in ${until(reset, now)}` : ''}`
 
+    const cswap = runJson($, ['cswap', 'codex', 'list', '--json'])
     const [usage, codex, proxy] = await Promise.all([
       cfg.subscription ? $.session.usage().catch(() => undefined) : undefined,
-      chatgptLimits($, now),
+      cswap.then(list => chatgptLimits($, now, list)),
       synced,
     ])
 
@@ -677,10 +682,17 @@ export const register: Register = (on, options) => {
     if (routes.length) out.unshift('Routing', ...routes.map(line => `  ${line}`), '')
     out.push(...await routingStatus($, cfg, now))
 
-    out.push('', `ChatGPT plan${codex.plan ? ` (${codex.plan})` : ''}`)
-    if (codex.signIn) out.push(`  ${codex.signIn}`)
-    for (const l of codex.limits ?? []) out.push(row(l.name, l.used, l.reset))
-    if (codex.note) out.push(`  ${codex.note}`)
+    const chatgpt = (codex: ChatgptLimits, where = '') => {
+      out.push('', `ChatGPT plan${codex.plan ? ` (${codex.plan})` : ''}${where}`)
+      if (codex.signIn) out.push(`  ${codex.signIn}`)
+      for (const l of codex.limits ?? []) out.push(row(l.name, l.used, l.reset))
+      if (codex.note) out.push(`  ${codex.note}`)
+    }
+    // Which account the proxy's ChatGPT models use: the login here, or another one with its own limits.
+    const { account: used, note } = proxyAccount(await cswap) ?? {}
+    chatgpt(codex, used ? `, this computer${used.active ? ' and the proxy' : ''}` : '')
+    if (used && !used.active) chatgpt(codexLimitsFrom(used, now), `, the proxy: ${used.alias ?? `account ${used.number}`}`)
+    if (note) out.push(`  ${note}`)
 
     const speeds = st.speeds.rows()
     if (speeds.length) out.push('', 'Session speed (medians)', ...speeds)

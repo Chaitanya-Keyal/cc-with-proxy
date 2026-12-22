@@ -29,7 +29,7 @@ From a local checkout, `./install.sh` adds this directory as a marketplace and i
 | `/usage` | Claude five-hour and weekly usage, optional ChatGPT limits, proxy status, fast mode and per-model medians when `show_speed` is on. Claude Code's own usage tab is under `/status`. |
 | `claude -p 'hi' --model local/qwen3` | Run a proxy model from the shell. Append `:fast` to a supported ID to request priority service once. |
 
-For ChatGPT usage, install [claudex-swap](https://github.com/NamanJindal121/claudex-swap) v0.2.0 or newer and run `cswap codex add` once. The plugin runs `cswap codex status --json` when you open `/usage`, or `codex-profiles status --json` if that gives nothing. It displays the plan and limits, not the account email. The plugin does not install packages.
+For ChatGPT usage, install [claudex-swap](https://github.com/NamanJindal121/claudex-swap) v0.2.0 or newer and run `cswap codex add` once. The plugin runs `cswap codex list --json` when you open `/usage`, or `codex-profiles status --json` if that gives nothing. It displays the plan and limits, not the account email. If claudex-swap is also set up with your proxy, `/usage` shows which account the proxy uses, and that account's limits if it isn't the one on this computer. The plugin does not install packages.
 
 ### Subagents on proxy models
 
