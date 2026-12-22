@@ -333,7 +333,7 @@ export type Limit = { name: string; used: number; reset?: number }
 export type ChatgptLimits = { plan?: string; signIn?: string; limits?: Limit[]; note?: string }
 
 /**
- * An account row of `cswap codex status --json`. Older versions report only `usage.state` and
+ * An account row of `cswap codex list --json`. Older versions report only `usage.state` and
  * `usage.windows`; everything else is optional. `note` says why numbers are old or missing.
  */
 export function codexLimitsFrom(account: any, now: number): ChatgptLimits {
@@ -341,9 +341,11 @@ export function codexLimitsFrom(account: any, now: number): ChatgptLimits {
   const ok = state === 'ok'
   const reading = ok ? account.usage : account.lastGoodUsage
   const failure = state === 'unavailable' ? account.usageError ?? state : state
+  // Codex renews only the login in use here; cswap renews the others itself.
+  const other = account.active === false
   const advice: string | undefined = {
-    'login expired': 'login expired: use Codex once to renew it',
-    'sign in again': 'sign in again: run codex login',
+    'login expired': other ? undefined : 'login expired: use Codex once to renew it',
+    'sign in again': `sign in again: run ${other ? `cswap codex login ${account.number}` : 'codex login'}`,
   }[state as string]
   if (!reading) return { note: advice ?? `no limits: ${failure}` }
 
@@ -360,6 +362,20 @@ export function codexLimitsFrom(account: any, now: number): ChatgptLimits {
   const age = `as of ${until(account.lastGoodAgeSeconds, 0)} ago`
   if (state === 'sign in again') return { plan, signIn: advice, limits, note: `(${age})` }
   return { plan, limits, note: `(${age}; ${advice ?? `last check failed: ${failure}`})` }
+}
+
+/**
+ * The account the model proxy uses, from `cswap codex list --json`, or a note when that isn't known.
+ * undefined: cswap has no proxy set up, or is too old to say.
+ */
+export function proxyAccount(list: any): { account?: any; note?: string } | undefined {
+  const proxy = list?.proxy
+  if (!proxy) return undefined
+  if (proxy.state === 'refused') return { note: "proxy account unknown: the proxy refused cswap's key" }
+  if (proxy.state !== 'ok') return { note: "proxy account unknown: cswap can't reach the proxy" }
+  const account = list.accounts?.find((a: any) => a.number === proxy.selected)
+  if (account) return { account }
+  return { note: proxy.selectedOnlyOnProxy ? "the proxy uses an account that isn't in cswap" : 'no account chosen on the proxy' }
 }
 
 // ---------------------------------------------------------------- response speed
