@@ -69,6 +69,9 @@ class H(BaseHTTPRequestHandler):
         elif req.get('model') == 'broken/auth':
             out = b'{"type":"error","error":{"type":"authentication_error","message":"not authorized"}}'
             self.send_response(401)
+        elif req.get('model') == 'broken/overloaded':
+            out = b'{"type":"error","error":{"type":"overloaded_error","message":"upstream overloaded"}}'
+            self.send_response(503)
         elif (LIMIT or THROTTLE) and self.path.startswith("/v1/messages"):
             out = b'{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}'
             self.send_response(429)

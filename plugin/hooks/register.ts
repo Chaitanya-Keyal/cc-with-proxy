@@ -486,6 +486,12 @@ export const register: Register = (on, options) => {
       }
       // An engine response can have isStreaming even for a 429. Inspect only
       // its initial status and headers. Never retry a successful stream.
+      // A proxy's temporary error moves this chat request on. No cooldown: it can pass
+      // in seconds, so the next request tries this provider again.
+      if (!isChecker && pool !== 'Claude' && [500, 502, 503, 504, 529].includes(res.status)) {
+        last = r
+        continue
+      }
       if (res.status !== 429) {
         if (res.ok && paused > now()) {
           await $.store.delete(pauseKey(pool)).catch(() => {})

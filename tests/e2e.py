@@ -233,6 +233,9 @@ def main():
     code, out, a, p, _ = scenario('auth error', chains, '--model', 'broken/auth')
     check('authentication failures never trigger a fallback', code != 0 and not a and bool(p)
           and all(x['json']['model'] == 'broken/auth' for x in p))
+    code, out, a, p, _ = scenario('proxy overloaded', chains, '--model', 'broken/overloaded')
+    check('a transient proxy failure advances to the next destination', code == 0 and 'pong' in out and not a
+          and [x['json']['model'] for x in p] == ['broken/overloaded', 'local/qwen3'], out[-300:])
 
     # The fallback asks for a harmless tool that requires classification. The fake
     # checker's ordinary 'pong' is not a valid verdict and must never approve it.
