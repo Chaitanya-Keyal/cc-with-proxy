@@ -29,7 +29,7 @@ From a local checkout, `./install.sh` adds this directory as a marketplace and i
 | `/usage` | Claude five-hour and weekly usage, optional ChatGPT limits, proxy status, fast mode and per-model medians when `show_speed` is on. Claude Code's own usage tab is under `/status`. |
 | `claude -p 'hi' --model local/qwen3` | Run a proxy model from the shell. Append `:fast` to a supported ID to request priority service once. |
 
-For ChatGPT usage, install [claudex-swap](https://github.com/NamanJindal121/claudex-swap) v0.2.0 or newer and run `cswap codex add` once. The plugin runs `cswap codex list --json` when you open `/usage`, or `codex-profiles status --json` if that gives nothing. It displays the plan and limits, not the account email. If claudex-swap v0.3.0 or newer is also set up with your proxy, `/usage` shows which account the proxy uses, and that account's limits if it isn't the one on this computer. The plugin does not install packages.
+For ChatGPT usage, install [claudex-swap](https://github.com/NamanJindal121/claudex-swap) v0.2.0 or newer and run `cswap codex add` once. The plugin runs `cswap codex list --json` when you open `/usage`, or `codex-profiles status --json` if that gives nothing. It displays the plan and limits, not the account email. If claudex-swap v0.3.0 or newer is also set up with your proxy (through [cpa-plugin-account-switch](https://github.com/Chaitanya-Keyal/cpa-plugin-account-switch)), `/usage` shows which account the proxy uses, and that account's limits if it isn't the one on this computer. The plugin does not install packages.
 
 ### Subagents on proxy models
 
@@ -113,10 +113,11 @@ The [Auto Mode Review plugin](https://github.com/lrussell887/cpa-plugin-auto-mod
 - A compact policy based on Claude Code's auto-mode defaults, not Anthropic's classifier. Omit `classifier_prompt` to use it.
 - `classifier_fallback_models` for reviewer failures across models, beyond CLIProxyAPI's credential retries.
 - `unreviewed_tools` to skip calls whose verdict Claude Code ignores. A read-only reply using just `Read` needs no reviewer request. Set `unreviewed_tools: []` to review every tool.
+- One reviewer at a time, with 90 seconds in total for a review by default, and system notices in the conversation marked as not the user's words.
 
 Choose a fast reviewer: shell commands, edits, web searches and subagents can wait for a verdict. **Every reviewer, including backups, may receive conversation history and tool inputs.**
 
-1. Get the plugin as a shared library for your proxy's platform. For the fork features above, build from the fork rather than downloading an upstream binary: `go build -buildmode=c-shared -o auto-mode-review.so .` (`make` does the same). Its `go.mod` pins the CLIProxyAPI SDK version, so match it to your proxy and rebuild when you upgrade the proxy. A plugin runs inside the proxy with every upstream key, so read the source before loading it.
+1. Get the plugin as a shared library for your proxy's platform. For the fork features above, download a prebuilt file for Linux, macOS or Windows from the [fork's releases](https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review/releases), not an upstream binary. Or build it from the fork: `go build -buildmode=c-shared -o auto-mode-review.so .` (`make` does the same). Its `go.mod` pins the CLIProxyAPI SDK version, so pick the release or source that matches your proxy, and update it when you upgrade the proxy. A plugin runs inside the proxy with every upstream key, so read the source before loading it.
 2. Put the file in a folder the proxy reads, and enable it in the proxy's `config.yaml`:
 
    ```yaml
