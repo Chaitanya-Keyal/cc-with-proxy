@@ -81,7 +81,7 @@ To try more than one model or go from a proxy back to Claude, add a `[fallbacks]
 
 Only the starting model's rule runs. An exact ID wins over the longest matching prefix. A matching rule replaces `on_limit`; an empty list disables fallback for that pattern. Without a subscription, Claude destinations are skipped. Auto-mode checks never use these lists.
 
-A subscription rejection or a proxy HTTP 429 advances to the next destination. So does a temporary proxy error (HTTP 500, 502, 503, 504 or 529), but only for that request: it starts no cooldown. Each prefix counts as one quota pool, so two models under the same prefix are not independent backups. The plugin remembers reset times across sessions, using `Retry-After` or a reset timestamp for proxies (one minute if absent). A pinned notice below the prompt names the selected model and the fallback. `/usage` shows chat and auto-mode routes separately, followed by cooldowns and reset times. Each request starts at the first available provider, so the original model returns automatically after reset without changing your saved pick.
+A subscription rejection or a proxy HTTP 429 advances to the next destination. So does a temporary proxy error (HTTP 500, 502, 503, 504 or 529), but only for that request: it starts no cooldown. A proxy 429 pauses only that model, in every session. The pause lasts a minute, or less if `Retry-After` or a reset timestamp says so. Then the next request tries the model again and falls back if it is still limited, so it returns by itself after a reset or an account switch on the proxy. With no fallback, nothing is held back: you see the proxy's own error. All Claude models share the subscription's limit and wait for its reset. A pinned notice below the prompt names the selected model, the fallback and when the model is tried again. `/usage` shows chat and auto-mode routes separately, followed by the paused models. Your saved pick doesn't change.
 
 Every destination can receive the full conversation and can incur charges. Choose trusted providers. Other errors and failed streams do not trigger a switch.
 
@@ -94,7 +94,7 @@ auto_mode_model = "gpt/checker"
 auto_mode_fallbacks = ["local/checker"]
 ```
 
-With a subscription, checks run on Claude first, then `gpt/checker`, then `local/checker`. Without one, they start at `auto_mode_model` and Claude entries are skipped. The plugin skips providers in cooldown and tries the next checker on a rate-limit response. A Claude throttle that doesn't exhaust the subscription pauses only the checker, not chat. Each prefix is one quota pool, so a second model from a pool already in the chain is skipped. This list never applies to chat, and an invalid verdict does not trigger another attempt. Claude Code still decides whether to allow the action. Every listed checker may receive tool inputs and conversation context.
+With a subscription, checks run on Claude first, then `gpt/checker`, then `local/checker`. Without one, they start at `auto_mode_model` and Claude entries are skipped. The plugin skips paused models and tries the next checker on a rate-limit response. A Claude throttle that doesn't exhaust the subscription pauses only the checker, not chat. Only the first model of each prefix is used. This list never applies to chat, and an invalid verdict does not trigger another attempt. Claude Code still decides whether to allow the action. Every listed checker may receive tool inputs and conversation context.
 
 ### Proxy-side auto-mode review
 
