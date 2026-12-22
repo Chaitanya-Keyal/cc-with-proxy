@@ -62,7 +62,7 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             req = {}
         ctype = "application/json"
-        if req.get('model', '').startswith('limited/'):
+        if req.get('model', '').startswith('limited/') and not os.path.exists(os.path.join(LOG, 'recovered')):
             out = b'{"type":"error","error":{"type":"rate_limit_error","message":"plan exhausted"}}'
             self.send_response(429)
             self.send_header('retry-after', '600')

@@ -41,6 +41,8 @@ import {
   proxySessionModel,
   proxyHeaders,
   proxyReset,
+  proxyRetry,
+  quotaPool,
   routeChain,
   removeSettings,
   until,
@@ -226,13 +228,13 @@ async function fastOn($: EngineInterface, cfg: Config): Promise<boolean> {
   return !!st.sessionId && (await $.fs.exists(fastFile(cfg)))
 }
 
-const PROXY_PAUSE = 'proxy_pause:'
+const PROXY_PAUSE = 'model_pause:'
 const CLAUDE_CHECK_PAUSE = 'claude_checker_paused_until'
 function pauseKey(pool: string): string {
   return pool === 'Claude' ? PAUSED_KEY : PROXY_PAUSE + pool
 }
 
-/** One reset timestamp per provider, shared across sessions. */
+/** When a paused proxy model or the Claude subscription is tried again, shared across sessions. */
 async function pausedUntil($: EngineInterface, pool = 'Claude', checker = false): Promise<number> {
   const v = await $.store.get(pauseKey(pool))
   const shared = typeof v === 'number' ? v : 0
@@ -244,9 +246,10 @@ async function pausedUntil($: EngineInterface, pool = 'Claude', checker = false)
 /** Describe the next request's route, not a model's past response or verdict. */
 async function describeRoute($: EngineInterface, name: string, chain: string[], now: number, checker = false): Promise<string | undefined> {
   const [primary, ...backups] = chain
-  if (!primary || (await pausedUntil($, provider(primary), checker)) <= now) return
+  const paused = primary ? await pausedUntil($, quotaPool(primary), checker) : 0
+  if (paused <= now) return
   for (const id of backups) {
-    if ((await pausedUntil($, provider(id), checker)) <= now) return `${name} fallback: ${primary} → ${id}`
+    if ((await pausedUntil($, quotaPool(id), checker)) <= now) return `${name} fallback: ${primary} → ${id}, trying ${primary} again in ${until(paused, now)}`
   }
   return `${name}: ${primary} rate-limited; no fallback available`
 }
@@ -263,14 +266,14 @@ async function routeNotices($: EngineInterface, cfg: Config, now: number, model?
   return routes.filter((line): line is string => line !== undefined)
 }
 
-/** Where every paused provider resets, plus the session's next route. */
+/** When Claude's limit resets and each paused proxy model is tried again. */
 async function routingStatus($: EngineInterface, cfg: Config, now: number): Promise<string[]> {
   const pools = ['Claude', ...(await $.store.keys()).filter(k => k.startsWith(PROXY_PAUSE)).map(k => k.slice(PROXY_PAUSE.length))]
   const rows: string[] = []
   for (const pool of pools) {
     const reset = await pausedUntil($, pool)
     if (reset <= now || (pool === 'Claude' && !cfg.subscription)) continue
-    rows.push(`  ${pool} limit reached, resets in ${until(reset, now)}`)
+    rows.push(`  ${pool} limit reached, ${pool === 'Claude' ? 'resets' : 'trying again'} in ${until(reset, now)}`)
   }
   const checkerReset = await $.store.get(CLAUDE_CHECK_PAUSE)
   if (cfg.subscription && typeof checkerReset === 'number' && checkerReset > now) {
@@ -469,7 +472,7 @@ export const register: Register = (on, options) => {
 
     let last
     for (const to of chain) {
-      const pool = provider(to)
+      const pool = quotaPool(to)
       const paused = await pausedUntil($, pool, isChecker)
       // With no alternative, let the provider return its own response. In particular,
       // never route a classifier request to a chat fallback.
@@ -503,16 +506,16 @@ export const register: Register = (on, options) => {
       // A plain Claude 429 can throttle the classifier without exhausting the
       // plan. Keep that cooldown separate so chat isn't sent elsewhere.
       const checkerThrottle = pool === 'Claude' && !subscriptionReset && isChecker
-      const reset = pool !== 'Claude' || checkerThrottle ? proxyReset(h, now()) : subscriptionReset
+      const reset = pool !== 'Claude' ? proxyRetry(h, now()) : checkerThrottle ? proxyReset(h, now()) : subscriptionReset
       if (reset === null) return r
       if (reset > now()) {
         await $.store.set(checkerThrottle ? CLAUDE_CHECK_PAUSE : pauseKey(pool), reset).catch(() => {})
-        log($, cfg, `${pool}${checkerThrottle ? ' checker' : ''} limit reached for ${until(reset, now())}`)
+        log($, cfg, `${pool}${checkerThrottle ? ' checker' : ''} limit reached, next try in ${until(reset, now())}`)
         await noteRoute($, cfg).catch(() => {})
       }
       last = r
     }
-    return last ?? { value: errorResponse(429, `All providers for ${model} are rate limited; see /usage`) }
+    return last ?? { value: errorResponse(429, `${model} and its fallbacks are rate limited; see /usage`) }
   }).catch(async ($, e, next) => {
     // The hook above failed. Past its send, keep what came back; before it, a request for a proxy
     // model is refused here rather than sent on to Anthropic as it stands.

@@ -29,7 +29,9 @@ import {
   proxyBody,
   proxyHeaders,
   proxyReset,
+  proxyRetry,
   proxySessionModel,
+  quotaPool,
   routeChain,
   until,
 } from '../plugin/hooks/core.ts'
@@ -92,16 +94,16 @@ test('no subscription: a session on a Claude model moves to a proxy model', () =
 })
 
 
-test('ordered fallbacks: exact match before longest prefix, one hop per quota pool', () => {
+test('ordered fallbacks: exact match before longest prefix, each proxy model and the Claude subscription once', () => {
   const c = config(`
 on_limit = "default/id"
 [fallbacks]
 "gpt/*" = ["claude-opus-5-5", "other/x"]
 "gpt/big*" = ["other/y"]
-"gpt/big" = ["gpt/small", "local/one", "local/two", "claude-sonnet-5-5"]
+"gpt/big" = ["gpt/big", "gpt/small", "local/one", "local/two", "claude-sonnet-5-5"]
 "local/*" = ["gpt/big", "extra/unused"]
 "claude-haiku-*" = []`)
-  assert.deepEqual(routeChain(c, 'gpt/big:fast'), ['gpt/big:fast', 'local/one', 'claude-sonnet-5-5'])
+  assert.deepEqual(routeChain(c, 'gpt/big:fast'), ['gpt/big:fast', 'gpt/small', 'local/one', 'local/two', 'claude-sonnet-5-5'])
   assert.deepEqual(routeChain(c, 'gpt/bigger'), ['gpt/bigger', 'other/y'])
   assert.deepEqual(routeChain(c, 'gpt/small'), ['gpt/small', 'claude-opus-5-5', 'other/x'])
   assert.deepEqual(routeChain(c, 'claude-opus-5-5'), ['claude-opus-5-5', 'default/id'])
@@ -139,6 +141,16 @@ test('proxy cooldown: seconds, HTTP dates, unix timestamps and bounded default',
   assert.equal(proxyReset({ 'x-ratelimit-reset': '3000' }, 1000), 3000)
   assert.equal(proxyReset({ 'retry-after': 'bad' }, 1000), 1060)
   assert.equal(proxyReset({ 'x-ratelimit-reset': '999' }, 1000), 1060)
+})
+
+test('a rate limit pauses one proxy model, for 5 minutes at most', () => {
+  assert.equal(quotaPool('gpt/a:fast'), quotaPool('gpt/a'))
+  assert.notEqual(quotaPool('gpt/b'), quotaPool('gpt/a'))
+  assert.equal(quotaPool('claude-opus-5-5'), quotaPool('claude-haiku-5-5'))
+  assert.equal(proxyRetry({ 'retry-after': '604800' }, 1000), 1300)
+  assert.equal(proxyRetry({ 'x-ratelimit-reset': '9000' }, 1000), 1300)
+  assert.equal(proxyRetry({ 'retry-after': '27' }, 1000), 1027)
+  assert.equal(proxyRetry({}, 1000), 1060)
 })
 
 test('beta filter', () => {

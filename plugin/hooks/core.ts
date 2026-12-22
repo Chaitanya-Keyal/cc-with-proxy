@@ -78,9 +78,15 @@ export function decide(cfg: Config, model: string | undefined, paused: boolean, 
   return cfg.on_limit
 }
 
-/** Prefixes are quota pools. The unprefixed Claude subscription is its own pool. */
+/** Who serves a model: its prefix, or Claude for the unprefixed subscription. */
 export function provider(model: string): string {
   return model.includes('/') ? model.slice(0, model.indexOf('/') + 1) : 'Claude'
+}
+
+/** What a rate limit pauses: one proxy model (`:fast` is the same one), or the whole Claude subscription. */
+export function quotaPool(model: string): string {
+  if (provider(model) === 'Claude') return 'Claude'
+  return model.endsWith(FAST_SUFFIX) ? model.slice(0, -FAST_SUFFIX.length) : model
 }
 
 /**
@@ -102,9 +108,9 @@ export function routeChain(cfg: Config, model: string): string[] {
   const legacy = provider(primary) === 'Claude' ? decide(cfg, primary, true) : null
   const targets = pattern ? cfg.fallbacks[pattern] ?? [] : legacy ? [legacy] : []
   const chain = [primary]
-  const seen = new Set([provider(primary)])
+  const seen = new Set([quotaPool(primary)])
   for (const target of targets) {
-    const pool = provider(target)
+    const pool = quotaPool(target)
     if (seen.has(pool) || (!cfg.subscription && pool === 'Claude')) continue
     seen.add(pool)
     chain.push(target)
@@ -135,6 +141,11 @@ export function proxyReset(headers: Record<string, string>, now: number): number
   const reset = Number(headers['x-ratelimit-reset'] ?? headers['anthropic-ratelimit-unified-reset'])
   if (Number.isFinite(reset) && reset > now && reset < 1e11) return Math.ceil(reset)
   return now + 60
+}
+
+/** When to try a rate-limited proxy model again: within 5 minutes, as the proxy may switch accounts long before the reset. */
+export function proxyRetry(headers: Record<string, string>, now: number): number {
+  return Math.min(proxyReset(headers, now), now + 5 * 60)
 }
 
 /** Whether Fast mode applies to a proxy model id: a `:fast` id always; a listed one when the session has it on. */

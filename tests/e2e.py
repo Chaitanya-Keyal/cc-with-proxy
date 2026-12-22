@@ -10,6 +10,7 @@ import base64
 import glob
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -120,6 +121,13 @@ class Run:
     def requests(self):
         return self.anthropic.requests(), self.proxy.requests()
 
+    def edit_store(self, pattern, new):
+        """Change ccp's saved state, such as when a pause ends, instead of waiting for it."""
+        [path] = Path(self.claude_dir, "plugins", "store").glob("ccp_*.json")
+        text, n = re.subn(pattern, new, path.read_text(), count=1)
+        path.write_text(text)
+        return n == 1
+
     def stop(self):
         self.anthropic.stop()
         self.proxy.stop()
@@ -200,7 +208,7 @@ def main():
 
     chains = '''max_tools = { "limited/" = 2 }
 [fallbacks]
-"claude-*" = ["limited/a", "limited/b", "local/qwen3"]
+"claude-*" = ["limited/a", "limited/a:fast", "local/qwen3"]
 "limited/*" = ["claude-sonnet-5-5", "local/qwen3"]
 "broken/*" = ["local/qwen3"]
 '''
@@ -208,19 +216,58 @@ def main():
     try:
         code, out = r.claude('--model', 'claude-sonnet-5-5')
         a, p = r.requests()
-        check('ordered fallback skips a sibling on the same plan', code == 0 and 'pong' in out and len(a) == 1
+        check('ordered fallback skips the fast variant of a limited model', code == 0 and 'pong' in out and len(a) == 1
               and [x['json']['model'] for x in p] == ['limited/a', 'local/qwen3'])
         check('each fallback starts with the original tools and proxy credentials', len(p) == 2
               and len(p[0]['json']['tools']) == 2 < len(p[1]['json']['tools'])
               and all(x['headers'].get('x-api-key') == KEY for x in p))
         _, usage = r.claude('--model', 'claude-sonnet-5-5', prompt='/usage')
         check('/usage lists cooldowns and active route', 'Claude limit reached' in usage
-              and 'limited/ limit reached' in usage
+              and 'limited/a limit reached, trying again in 5m' in usage
               and 'Chat fallback: claude-sonnet-5-5 → local/qwen3' in usage, usage[:300])
         code, out = r.claude('--model', 'claude-sonnet-5-5')
         a, p = r.requests()
-        check('another session skips both paused providers', code == 0 and len(a) == 1
+        check('another session skips Claude and the paused model', code == 0 and len(a) == 1
               and [x['json']['model'] for x in p] == ['limited/a', 'local/qwen3', 'local/qwen3'])
+    finally:
+        r.stop()
+
+    # A proxy 429 (Retry-After: 10 minutes) pauses that model only, for 5 minutes at most.
+    r = Run('[fallbacks]\n"limited/*" = ["local/qwen3"]\n')
+    try:
+        sent = lambda: [x['json']['model'] for x in r.requests()[1]]
+        expire = lambda: r.edit_store(r'("model_pause:limited/a": )\d+', r'\g<1>1000000000')
+        r.claude(prompt='/usage')
+        old = r.edit_store(r'^\{', '{"proxy_pause:limited/": 4000000000,')
+        r.claude('--model', 'limited/a')
+        check('an old prefix-wide pause is ignored', old and sent() == ['limited/a', 'local/qwen3'], sent())
+        _, usage = r.claude('--model', 'limited/a', prompt='/usage')
+        check('/usage says when the paused model is tried again', 'limited/ limit' not in usage
+              and re.search(r'Chat fallback: limited/a → local/qwen3, trying limited/a again in [45]m', usage)
+              and re.search(r'limited/a limit reached, trying again in [45]m', usage), usage[:400])
+        r.claude('--model', 'limited/b')
+        check('a sibling model is still tried', sent()[2:] == ['limited/b', 'local/qwen3'], sent())
+        ok = expire()
+        code, out = r.claude('--model', 'limited/a')
+        check('still limited after the pause: falls back in the same request', ok and code == 0 and 'pong' in out
+              and sent()[4:] == ['limited/a', 'local/qwen3'], sent())
+        Path(r.proxy.log, 'recovered').touch()  # such as an account switch on the proxy
+        r.claude('--model', 'limited/a')
+        ok = expire()
+        code, out = r.claude('--model', 'limited/a')
+        check('the model comes back by itself after the pause', ok and code == 0
+              and sent()[6:] == ['local/qwen3', 'limited/a'], sent())
+        _, usage = r.claude('--model', 'limited/a', prompt='/usage')
+        check('no notice once it is back', 'Chat fallback' not in usage and 'limited/a limit' not in usage, usage[:300])
+    finally:
+        r.stop()
+
+    r = Run('')
+    try:
+        outs = [r.claude('--model', 'limited/a') for _ in range(2)]
+        p = r.requests()[1]
+        check("without a backup, every request gets the provider's own 429", len(p) == 2
+              and all(code != 0 and 'plan exhausted' in out for code, out in outs), outs)
     finally:
         r.stop()
 
