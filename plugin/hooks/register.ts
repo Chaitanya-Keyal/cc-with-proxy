@@ -5,7 +5,8 @@
 //     proxy's key; Claude requests go to Anthropic untouched (Claude Code drops its own login from
 //     any request sent elsewhere, so the proxy never sees it)
 //   - switches Claude requests to `on_limit` once Anthropic says the subscription limit is reached
-//   - answers /fast on proxy models (OpenAI's priority tier) and /usage (Claude, ChatGPT and proxy)
+//   - answers /fast on proxy models (OpenAI's priority tier), /fallback (this session's fallbacks on
+//     or off) and /usage (Claude, ChatGPT and proxy)
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 import { atom, read, update } from 'claude-code'
 import {
@@ -211,7 +212,7 @@ async function removeFromSettings($: EngineInterface): Promise<string> {
   return changed ? `Removed ccp's /model list and settings from ${st.settingsPath}` : `Nothing of ccp's in ${st.settingsPath}`
 }
 
-/** Old request logs and fast-mode markers go. */
+/** Old request logs, fast-mode and fallback markers go. */
 async function prune($: EngineInterface, dir: string, days: number): Promise<void> {
   try {
     for (const f of await $.fs.list(dir)) {
@@ -227,6 +228,18 @@ function fastFile(cfg: Config): string {
 
 async function fastOn($: EngineInterface, cfg: Config): Promise<boolean> {
   return !!st.sessionId && (await $.fs.exists(fastFile(cfg)))
+}
+
+/**
+ * Fallbacks are off for a session while this file exists. The id is asked for each time: /clear and
+ * /resume change it without a new session.start.
+ */
+async function noFallbackFile($: EngineInterface, cfg: Config): Promise<string> {
+  return `${cfg.state_dir}/no-fallback/${await $.session.id()}`
+}
+
+async function fallbacksOn($: EngineInterface, cfg: Config): Promise<boolean> {
+  return !(await $.fs.exists(await noFallbackFile($, cfg)))
 }
 
 const PROXY_PAUSE = 'model_pause:'
@@ -250,7 +263,7 @@ function retryIn(pool: string, at: number, now: number): string {
 }
 
 /** Describe the next request's route, not a model's past response or verdict. */
-async function describeRoute($: EngineInterface, name: string, chain: string[], now: number, checker = false): Promise<string | undefined> {
+async function describeRoute($: EngineInterface, name: string, chain: string[], now: number, checker = false, none = 'no fallback available'): Promise<string | undefined> {
   const [primary, ...backups] = chain
   if (!primary) return
   const pool = quotaPool(primary)
@@ -259,16 +272,17 @@ async function describeRoute($: EngineInterface, name: string, chain: string[], 
   for (const id of backups) {
     if ((await pausedUntil($, quotaPool(id), checker)) <= now) return `${name} fallback: ${primary} → ${id}, trying ${primary} again ${retryIn(pool, paused, now)}`
   }
-  return `${name}: ${primary} rate-limited; no fallback available`
+  return `${name}: ${primary} rate-limited; ${none}`
 }
 
 async function routeNotices($: EngineInterface, cfg: Config, now: number, model?: string): Promise<string[]> {
-  const chat = routeChain(cfg, model ?? await $.session.model())
+  const fallbacks = await fallbacksOn($, cfg)
+  const chat = routeChain(cfg, model ?? await $.session.model(), fallbacks)
   const checker = checkModel(cfg)
   const local = cfg.subscription || checker === await $.env.get('CLAUDE_CODE_AUTO_MODE_MODEL')
   const checks = local && checker !== NO_CHECK_MODEL ? checkerChain(cfg, checker) : []
   const routes = await Promise.all([
-    describeRoute($, 'Chat', chat, now),
+    describeRoute($, 'Chat', chat, now, false, fallbacks ? undefined : 'fallbacks are off (/fallback on)'),
     describeRoute($, 'Auto mode', checks, now, true),
   ])
   return routes.filter((line): line is string => line !== undefined)
@@ -373,6 +387,13 @@ export const register: Register = (on, options) => {
       void refresh($, cfg)
       prune($, `${cfg.state_dir}/log`, 7)
       prune($, `${cfg.state_dir}/fast`, 30)
+      prune($, `${cfg.state_dir}/no-fallback`, 30)
+      await $.command.register({
+        name: 'fallback',
+        description: 'Turn model fallbacks on or off for this session',
+        argumentHint: '[on | off]',
+        immediate: true,
+      }).catch(err => $.ui.log(`ccp: no /fallback: ${err}`))
       await noteRoute($, cfg).catch(() => {})
       // Cooldowns are shared and can expire while this session is idle.
       st.routeTimer ??= $.clock.every(15_000, () => { void noteRoute($, cfg).catch(() => {}) })
@@ -443,7 +464,7 @@ export const register: Register = (on, options) => {
       && path.split('?')[0] === '/v1/messages' && body.stream !== true && !body.tools?.length
     const chain = isChecker ? checkerChain(cfg, model) : judging
       ? [decide(cfg, model, (await pausedUntil($)) > now(), true) ?? model]
-      : routeChain(cfg, model)
+      : routeChain(cfg, model, await fallbacksOn($, cfg))
 
     const send = async (to: string) => {
       if (to === NO_CHECK_MODEL) {
@@ -507,7 +528,8 @@ export const register: Register = (on, options) => {
         continue
       }
       if (res.status !== 429) {
-        if (res.ok && paused > now()) {
+        // Counting tokens works during a limit, so it doesn't show that the limit is over.
+        if (res.ok && paused > now() && !path.includes('/count_tokens')) {
           await $.store.delete(pauseKey(pool)).catch(() => {})
           await noteRoute($, cfg).catch(() => {})
         }
@@ -633,6 +655,26 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  // ------------------------------------------------------------ /fallback
+
+  on('command.run', { command: 'fallback' }, async ($, e, next) => {
+    const cfg = await load($)
+    if (!cfg) return next(e)
+    const show = (text: string) => ({ text, isTextDisplayOnly: true as const })
+    const arg = e.args.trim().toLowerCase()
+    if (arg && arg !== 'on' && arg !== 'off') return show('Usage: /fallback [on | off]')
+    const file = await noFallbackFile($, cfg)
+    const wasOn = !(await $.fs.exists(file))
+    const turnOn = arg ? arg === 'on' : !wasOn
+    if (!turnOn) await $.fs.write(file, '')
+    else if (!wasOn) await $.fs.remove(file)
+    await noteRoute($, cfg).catch(() => {})
+    return show(turnOn ? 'Fallbacks on for this session'
+      : 'Fallbacks off for this session: requests stay on the selected model. Auto-mode safety checks keep their backups.')
+  }).catch(($, e, next) =>
+    next.called ? next(e) : { text: `ccp's /fallback failed (${next.error?.kind ?? 'error'}); see claude --debug`, isTextDisplayOnly: true },
+  )
+
   // ------------------------------------------------------------ /usage
 
   on('command.describe', { command: 'usage' }, async ($, e, next) => {
@@ -700,6 +742,7 @@ export const register: Register = (on, options) => {
     out.push('', 'Proxy')
     out.push(`  ${cfg.proxy_url} · ${proxy}`)
     out.push(`  fast mode ${(await fastOn($, cfg)) ? `on (${cfg.fast.join(', ')})` : 'off'} for this session`)
+    out.push(`  fallbacks ${(await fallbacksOn($, cfg)) ? 'on' : 'off'} for this session`)
 
     out.push('', "Claude Code's own usage page: /status, Usage tab")
     return { text: out.join('\n'), isTextDisplayOnly: true }

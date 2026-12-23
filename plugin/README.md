@@ -4,7 +4,7 @@
 /plugin install ccp --marketplace Chaitanya-Keyal/cc-with-proxy
 ```
 
-Use `/model` to switch between Claude and models served by a proxy you choose. Configure the proxy URL and client key in the plugin's **Configure** dialog, then restart Claude Code. Use `/usage` to check the connection and `/fast` to toggle priority service on supported models. See the [configuration guide](https://github.com/Chaitanya-Keyal/cc-with-proxy#configure-routing) for optional settings.
+Use `/model` to switch between Claude and models served by a proxy you choose. Configure the proxy URL and client key in the plugin's **Configure** dialog, then restart Claude Code. Use `/usage` to check the connection, `/fast` to toggle priority service on supported models, and `/fallback` to turn fallbacks off or on for the session. See the [configuration guide](https://github.com/Chaitanya-Keyal/cc-with-proxy#configure-routing) for optional settings.
 
 ## What leaves your machine
 
@@ -18,7 +18,7 @@ Use `/model` to switch between Claude and models served by a proxy you choose. C
 
 The plugin reads optional settings from `~/.config/ccp/config.toml`. It updates `modelPicker` in Claude Code's user settings and tracks the generated list in plugin storage. It can set `CLAUDE_CODE_AUTO_MODE_MODEL` for a configured checker. No-subscription mode also sets a placeholder `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_DEFAULT_MODEL` and, unless `proxy_reviews_auto_mode` is on, `CLAUDE_CODE_AUTO_MODE_SERVER=0`. In that mode it runs `/model` to move a session off a Claude model, which saves the proxy model it picks as Claude Code's default. A temporary subscription limit does not enable no-subscription login settings.
 
-Claude usage and reset information stay in plugin storage until replaced or removed. Under `~/.cache/ccp`, request logs contain up to 300 lines per session with model IDs, request paths, routing, timings and status, not request bodies. Startup prunes logs older than seven days and fast-mode markers older than thirty days. Claude Code also receives debug log entries.
+Claude usage and reset information stay in plugin storage until replaced or removed. Under `~/.cache/ccp`, request logs contain up to 300 lines per session with model IDs, request paths, routing, timings and status, not request bodies. Startup prunes logs older than seven days and fast-mode and fallback markers older than thirty days. Claude Code also receives debug log entries.
 
 Before uninstalling, close other sessions and run `CCP_UNINSTALL=1 claude -p /usage` to remove generated settings. Confirm cleanup, then uninstall the plugin through Claude Code. The optional configuration and cache are yours to keep or remove.
 

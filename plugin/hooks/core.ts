@@ -34,7 +34,7 @@ export type Config = {
    */
   proxy_reviews_auto_mode: boolean
   picker: Picker
-  /** Where ccp keeps its files (fast-mode markers, request logs): ~/.cache/ccp. */
+  /** Where ccp keeps its files (fast-mode and fallback markers, request logs): ~/.cache/ccp. */
   state_dir: string
 }
 
@@ -98,10 +98,13 @@ export function proxySessionModel(cfg: Config, current: string | undefined, save
   return typeof saved === 'string' && provider(saved) !== 'Claude' ? saved : cfg.default_model
 }
 
-/** Resolve only the starting model's rule. Never recursively expand a fallback's own rules. */
-export function routeChain(cfg: Config, model: string): string[] {
+/**
+ * Resolve only the starting model's rule. Never recursively expand a fallback's own rules.
+ * With `fallbacks` false (/fallback off) the starting model is the whole chain.
+ */
+export function routeChain(cfg: Config, model: string, fallbacks = true): string[] {
   const primary = decide(cfg, model, false) ?? model
-  if (primary === NO_CHECK_MODEL) return [primary]
+  if (primary === NO_CHECK_MODEL || !fallbacks) return [primary]
   const id = primary.endsWith(FAST_SUFFIX) ? primary.slice(0, -FAST_SUFFIX.length) : primary
   const pattern = Object.keys(cfg.fallbacks).filter(k => glob(k, id))
     .sort((a, b) => Number(b === id) - Number(a === id) || b.length - a.length)[0]

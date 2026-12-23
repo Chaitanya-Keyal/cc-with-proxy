@@ -113,6 +113,15 @@ on_limit = "default/id"
   assert.deepEqual(routeChain({ ...c, subscription: false, default_model: 'gpt/small' }, 'claude-opus-5-5'), ['gpt/small', 'other/x'])
 })
 
+test('/fallback off keeps only the selected model, or default_model without a subscription', () => {
+  const c = config('on_limit = "api-key"\n[fallbacks]\n"gpt/*" = ["other/x"]')
+  assert.deepEqual(routeChain(c, 'gpt/a').length, 2)
+  assert.deepEqual(routeChain(c, 'gpt/a', false), ['gpt/a'])
+  assert.deepEqual(routeChain(c, 'claude-opus-5-5').length, 2)
+  assert.deepEqual(routeChain(c, 'claude-opus-5-5', false), ['claude-opus-5-5'])
+  assert.deepEqual(routeChain({ ...c, subscription: false, default_model: 'gpt/a' }, 'claude-opus-5-5', false), ['gpt/a'])
+})
+
 test('with a subscription Claude checks first, then auto_mode_model, then its fallbacks', () => {
   const c = config('auto_mode_model = "gpt/check"\nauto_mode_fallbacks = ["claude-sonnet-5-5", "local/check"]')
   assert.deepEqual(checkerChain(c, 'claude-sonnet-5[1m]'), ['claude-sonnet-5[1m]', 'gpt/check', 'local/check'])
@@ -442,6 +451,7 @@ test('settings: refuses', () => {
 
 test('a thread continuation is recognised; a new thread and a plain request hold everything', () => {
   assert.ok(continuesThread({ thread: { type: 'continue', previous_message_id: 'm1' } }))
+  assert.ok(continuesThread({ thread: { type: 'continue' } }))
   assert.ok(continuesThread({ thread: { previous_message_id: 'm1' } }))
   assert.ok(!continuesThread({ thread: { type: 'create' } }))
   assert.ok(!continuesThread({ diagnostics: { previous_message_id: 'm1' } }))
