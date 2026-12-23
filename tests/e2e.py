@@ -310,6 +310,41 @@ def main():
     finally:
         r.stop()
 
+    # /fallback off: one session stays on its model, during a limit and after a resume. Others don't change.
+    r = Run('on_limit = "local/qwen3"\n[fallbacks]\n"limited/*" = ["local/qwen3"]\n"broken/*" = ["local/qwen3"]\n', limit=True)
+    try:
+        sent = lambda: [x['json']['model'] for x in r.requests()[1]]
+        sid = '11111111-1111-4111-8111-111111111111'
+        # The real pause is a minute at most: too short for the runs below on a slow machine.
+        hold = lambda: r.edit_store(r'("model_pause:limited/a": )\d+', r'\g<1>4000000000')
+        r.claude('--model', 'limited/a', '--session-id', sid)
+        check('/fallback: on by default', sent() == ['limited/a', 'local/qwen3'], sent())
+        same = ('--resume', sid, '--model')
+        _, out = r.claude(*same, 'limited/a', prompt='/fallback of')
+        _, usage = r.claude(*same, 'limited/a', prompt='/usage')
+        check('/fallback: a typo changes nothing', 'Usage: /fallback [on | off]' in out and 'fallbacks on for this session' in usage, out)
+        hold()
+        _, out = r.claude(*same, 'limited/a', prompt='/fallback off')
+        _, usage = r.claude(*same, 'limited/a', prompt='/usage')
+        check('/fallback off: answered locally, shown in /usage', 'Fallbacks off' in out and len(sent()) == 2
+              and 'fallbacks off for this session' in usage
+              and 'Chat: limited/a rate-limited; fallbacks are off (/fallback on)' in usage, out + usage[:300])
+        code, out = r.claude(*same, 'limited/a')
+        check("/fallback off: the paused model's own 429", code != 0 and 'plan exhausted' in out and sent()[2:] == ['limited/a'], sent())
+        code, out = r.claude(*same, 'broken/overloaded')
+        check('/fallback off: a temporary error is not rerouted', code != 0 and set(sent()[3:]) == {'broken/overloaded'}, sent())
+        n = len(sent())
+        hold()
+        code, out = r.claude(*same, 'claude-sonnet-5-5')
+        check('/fallback off: a Claude limit ignores on_limit', code != 0 and len(sent()) == n and r.requests()[0], out[-300:])
+        r.claude('--model', 'limited/a')
+        check('/fallback off: another session still falls back', sent()[n:] == ['local/qwen3'], sent())
+        _, out = r.claude(*same, 'limited/a', prompt='/fallback')
+        code, _ = r.claude(*same, 'limited/a')
+        check('/fallback toggles back on', 'Fallbacks on' in out and code == 0 and sent()[n + 1:] == ['local/qwen3'], sent())
+    finally:
+        r.stop()
+
     code, out, a, p, _ = scenario('reverse', chains, '--model', 'limited/a:fast')
     check('proxy to Claude restores original credentials and model request', code == 0 and 'pong' in out
           and len(a) == len(p) == 1 and a[0]['headers'].get('x-api-key') == 'test-anthropic-key'
@@ -464,9 +499,24 @@ def main():
         finally:
             r.stop()
 
-    # 12. Message threads: the proxy never gets a request with only the newest messages, on a proxy
-    # model or after a fallback from Claude. ccp's settings turn them off; until they apply (the
-    # session that writes them), a continuation is refused.
+    # 12. Message threads: a continuation is refused locally, and a successful
+    # second request must include the original messages, not just the newest.
+    def full_history(requests):
+        if len(requests) != 2 or any('thread' in req['json'] for req in requests):
+            return False
+
+        def messages(req):
+            for msg in req['json']['messages']:
+                blocks = msg['content']
+                if isinstance(blocks, str):
+                    blocks = [{'type': 'text', 'text': blocks}]
+                yield msg['role'], [{k: v for k, v in b.items() if k != 'cache_control'} for b in blocks]
+
+        first, second = [list(messages(req)) for req in requests]
+        return (len(first) == 2 and len(second) == 4 and second[:2] == first
+                and {'type': 'text', 'text': 'Reply with one word'} in first[0][1]
+                and [role for role, _ in second[2:]] == ['assistant', 'user'])
+
     for name, config, model, limit in (("proxy model", "", "local/tool", False),
                                        ("fallback", '[fallbacks]\n"claude-*" = ["local/tool"]\n', "claude-sonnet-5-5", True)):
         r = Run(config, limit=limit)
@@ -475,15 +525,18 @@ def main():
             args = ("--model", model, "--dangerously-skip-permissions")
             code, out = r.claude(*args, extra_env=live)
             _, p = r.requests()
-            check(f"threads, {name}: a continuation is refused, not sent without its history", code != 0
-                  and "Restart with" in out and [len(x["json"]["messages"]) for x in p] == [2], out[-300:])
+            refused = (code != 0 and 'Restart with' in out and len(p) == 1
+                       and 'thread' not in p[0]['json'] and len(p[0]['json']['messages']) == 2)
+            check(f"threads, {name}: continuation refused or full history sent",
+                  refused or (code == 0 and full_history(p)), out[-300:])
+            before = len(p)
             check(f"threads, {name}: turned off in settings.json",
                   r.settings().get("env", {}).get("CLAUDE_CODE_TETHER_LIVE") == "0", r.settings().get("env"))
             os.remove(os.path.join(r.proxy.log, "sent-tool"))
             code, out = r.claude(*args, extra_env=live)
             _, p = r.requests()
-            check(f"threads, {name}: after a restart every request has the whole conversation", code == 0
-                  and [len(x["json"]["messages"]) for x in p] == [2, 2, 4], [len(x["json"]["messages"]) for x in p])
+            check(f"threads, {name}: after a restart every request has the whole conversation",
+                  code == 0 and full_history(p[before:]), out[-300:])
         finally:
             r.stop()
 

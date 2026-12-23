@@ -26,7 +26,8 @@ From a local checkout, `./install.sh` adds this directory as a marketplace and i
 |---|---|
 | `/model` | Claude models stay first. Proxy models follow, grouped by source. Enter saves a default; `s` switches for the session. |
 | `/fast` | On Claude, the built-in command. On a proxy model, toggles priority service for models listed in `fast`. The hint follows the selected model. |
-| `/usage` | Claude five-hour and weekly usage, optional ChatGPT limits, proxy status, fast mode and per-model medians when `show_speed` is on. Claude Code's own usage tab is under `/status`. |
+| `/fallback [on \| off]` | Turns [fallbacks](#ordered-rate-limit-fallbacks) off or on for this session. |
+| `/usage` | Claude five-hour and weekly usage, optional ChatGPT limits, proxy status, fast mode, fallbacks and per-model medians when `show_speed` is on. Claude Code's own usage tab is under `/status`. |
 | `claude -p 'hi' --model local/qwen3` | Run a proxy model from the shell. Append `:fast` to a supported ID to request priority service once. |
 
 For ChatGPT usage, install [claudex-swap](https://github.com/NamanJindal121/claudex-swap) v0.2.0 or newer and run `cswap codex add` once. The plugin runs `cswap codex list --json` when you open `/usage`, or `codex-profiles status --json` if that gives nothing. It displays the plan and limits, not the account email. If claudex-swap v0.3.0 or newer is also set up with your proxy (through [cpa-plugin-account-switch](https://github.com/Chaitanya-Keyal/cpa-plugin-account-switch)), `/usage` shows which account the proxy uses, and that account's limits if it isn't the one on this computer. The plugin does not install packages.
@@ -82,6 +83,8 @@ To try more than one model or go from a proxy back to Claude, add a `[fallbacks]
 Only the starting model's rule runs. An exact ID wins over the longest matching prefix. A matching rule replaces `on_limit`; an empty list disables fallback for that pattern. Without a subscription, Claude destinations are skipped. Auto-mode checks never use these lists.
 
 A subscription rejection or a proxy HTTP 429 advances to the next destination. So does a temporary proxy error (HTTP 500, 502, 503, 504 or 529), but only for that request: it starts no cooldown. A proxy 429 pauses only that model, in every session. The pause lasts a minute, or less if `Retry-After` or a reset timestamp says so. Then the next request tries the model again and falls back if it is still limited, so it returns by itself after a reset or an account switch on the proxy. With no fallback, nothing is held back: you see the proxy's own error. All Claude models share the subscription's limit and wait for its reset. A pinned notice below the prompt names the selected model, the fallback and when the model is tried again. `/usage` shows chat and auto-mode routes separately, followed by the paused models. Your saved pick doesn't change.
+
+To stay on the selected model, run `/fallback off`: from the next request on, subagents included, you see its own limit or error instead. This covers `[fallbacks]` and `on_limit`, not auto-mode checks. It applies to this session only and survives a resume; `/fallback on` or a new session, including after `/clear`, brings fallbacks back.
 
 Every destination can receive the full conversation and can incur charges. Choose trusted providers. Other errors and failed streams do not trigger a switch.
 
